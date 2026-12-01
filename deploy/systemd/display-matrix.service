@@ -1,0 +1,19 @@
+[Unit]
+Description=MAX7219 matrix display
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/
+EnvironmentFile=-/etc/displays/youtube.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/bin/sh /home/pi/scripts/starter.sh
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+KillMode=control-group
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

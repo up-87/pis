@@ -1,0 +1,13 @@
+.idea/
+.junie/
+.superpowers/
+__pycache__/
+*.py[cod]
+*.swp
+.env
+.env.*
+*.key
+control.json
+deploy/*.zip
+wall-display/rpi-rgb-led-matrix/
+wall-display/scripts/git/

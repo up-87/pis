@@ -1,0 +1,291 @@
+import http.client
+import importlib.util
+import inspect
+import json
+import runpy
+import socket
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from test_matrix_control import TOKEN as MATRIX_TOKEN, load_control
+from test_display_regressions import FakeImage, _fake_pil
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PATH = ROOT / "wall-display/scripts/led/wall_control.py"
+TOKEN = "b" * 40
+
+
+class WallControlTests(unittest.TestCase):
+    def setUp(self):
+        self.assertTrue(PATH.exists(), "wall control is not implemented")
+        spec = importlib.util.spec_from_file_location("wall_control_test", PATH)
+        self.wall = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.wall)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.control = self.wall.WallControl(self.root / "wall-state.json")
+
+    def write_config(self, name, data):
+        path = self.root / name
+        path.write_text(json.dumps(data), encoding="utf-8")
+        path.chmod(0o600)
+        return path
+
+    def start_matrix(self):
+        module = load_control(self)
+        control = module.MatrixControl(self.root / "matrix-state.json")
+        path = self.write_config("matrix.json", {
+            "bind_address": "127.0.0.1", "port": 0,
+            "token": MATRIX_TOKEN, "allowed_peer": "127.0.0.1"})
+        server = module.start_server(control, path)
+        self.addCleanup(server.stop)
+        return control, server
+
+    def start_wall(self, matrix_port=1, **overrides):
+        config = {"bind_address": "127.0.0.1", "port": 0, "token": TOKEN,
+                  "allowed_hosts": ["127.0.0.1"],
+                  "matrix_url": "http://127.0.0.1:{}".format(matrix_port),
+                  "matrix_token": MATRIX_TOKEN}
+        config.update(overrides)
+        path = self.write_config("wall.json", config)
+        server = self.wall.start_server(self.control, path)
+        self.addCleanup(server.stop)
+        return server
+
+    def request(self, server, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+        self.addCleanup(conn.close)
+        request_headers = {"X-Display-Token": TOKEN}
+        if body is not None:
+            request_headers["Content-Type"] = "application/json"
+            body = json.dumps(body).encode("utf-8")
+        request_headers.update(headers or {})
+        conn.request(method, path, body=body, headers=request_headers)
+        response = conn.getresponse()
+        raw = response.read()
+        return response.status, raw, dict(response.getheaders())
+
+    def test_missing_and_invalid_configuration_disables_listener(self):
+        self.assertIsNone(self.wall.start_server(self.control, self.root / "missing.json"))
+        path = self.write_config("invalid.json", {"token": "short"})
+        self.assertIsNone(self.wall.start_server(self.control, path))
+
+    def test_page_is_available_without_embedding_password(self):
+        server = self.start_wall()
+        status, body, headers = self.request(server, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"text/html", headers["Content-Type"].encode())
+        self.assertNotIn(TOKEN.encode(), body)
+
+    def test_wall_api_requires_authentication_and_rejects_cross_origin_and_host(self):
+        server = self.start_wall()
+        for headers, expected in (({"X-Display-Token": "wrong"}, 401),
+                                  ({"Origin": "http://evil.example"}, 403),
+                                  ({"Host": "evil.example"}, 403)):
+            status, _, _ = self.request(server, "POST", "/api/wall/mode",
+                                        {"enabled": False}, headers)
+            self.assertEqual(status, expected)
+        self.assertTrue(self.control.get_enabled())
+        status, _, _ = self.request(server, "POST", "/api/wall/mode", {"enabled": False})
+        self.assertEqual(status, 200)
+        self.assertFalse(self.wall.WallControl(self.root / "wall-state.json").get_enabled())
+
+    def test_partial_request_times_out_without_blocking_next_request(self):
+        server = self.start_wall()
+        host, port = server.server_address
+        with socket.create_connection(server.server_address, timeout=5) as conn:
+            request = ("POST /api/wall/message HTTP/1.0\r\nHost: {}:{}\r\n"
+                       "X-Display-Token: {}\r\nContent-Type: application/json\r\n"
+                       "Content-Length: 20\r\n\r\n{{").format(host, port, TOKEN)
+            conn.sendall(request.encode())
+            response = conn.recv(4096)
+        self.assertIn(b" 408 ", response)
+        status, _, _ = self.request(server, "GET", "/api/wall/status")
+        self.assertEqual(status, 200)
+
+    def test_malformed_json_is_rejected(self):
+        server = self.start_wall()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+        self.addCleanup(conn.close)
+        conn.request("POST", "/api/wall/message", body=b"{", headers={"X-Display-Token": TOKEN,
+                                                                       "Content-Type": "application/json"})
+        self.assertEqual(conn.getresponse().status, 400)
+
+    def test_slow_trickled_body_cannot_hold_listener_indefinitely(self):
+        server = self.start_wall()
+        done = threading.Event()
+        sent = threading.Event()
+
+        def trickle():
+            try:
+                with socket.create_connection(server.server_address, timeout=1) as conn:
+                    host, port = server.server_address
+                    request = ("POST /api/wall/message HTTP/1.0\r\nHost: {}:{}\r\n"
+                               "X-Display-Token: {}\r\nContent-Type: application/json\r\n"
+                               "Content-Length: 100\r\n\r\n{{").format(host, port, TOKEN)
+                    conn.sendall(request.encode())
+                    sent.set()
+                    while not done.wait(0.3):
+                        conn.sendall(b" ")
+            except OSError:
+                pass
+
+        thread = threading.Thread(target=trickle, daemon=True)
+        thread.start()
+        self.addCleanup(done.set)
+        self.assertTrue(sent.wait(2))
+        time.sleep(0.2)
+        conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/wall/status", headers={"X-Display-Token": TOKEN})
+        self.assertEqual(conn.getresponse().status, 200)
+        done.set()
+        thread.join(timeout=1)
+
+    def test_literal_messages_queue_and_full_response(self):
+        server = self.start_wall()
+        for invalid in ("", "bad\nline", "\ud800", "\u0085"):
+            status, _, _ = self.request(server, "POST", "/api/wall/message", {"text": invalid})
+            self.assertEqual(status, 400)
+        for _ in range(8):
+            status, _, _ = self.request(server, "POST", "/api/wall/message",
+                                        {"text": "[date] ö <script>"})
+            self.assertEqual(status, 202)
+        status, _, _ = self.request(server, "POST", "/api/wall/message", {"text": "extra"})
+        self.assertEqual(status, 429)
+        self.assertEqual(self.control.next_message(), "[date] ö <script>")
+        status, _, _ = self.request(server, "POST", "/api/wall/message", {"text": "x" * 5000})
+        self.assertEqual(status, 413)
+
+    def test_matrix_requests_are_forwarded_and_errors_are_reported(self):
+        matrix_control, matrix = self.start_matrix()
+        server = self.start_wall(matrix_port=matrix.server_address[1])
+        status, _, _ = self.request(server, "POST", "/api/matrix/mode", {"enabled": False})
+        self.assertEqual(status, 200)
+        self.assertFalse(matrix_control.get_enabled())
+        status, _, _ = self.request(server, "POST", "/api/matrix/message", {"text": "Hello"})
+        self.assertEqual(status, 202)
+        self.assertEqual(matrix_control.next_message(), "Hello")
+        for _ in range(8):
+            matrix_control.enqueue("full")
+        status, _, _ = self.request(server, "POST", "/api/matrix/message", {"text": "extra"})
+        self.assertEqual(status, 429)
+        matrix.stop()
+        status, _, _ = self.request(server, "GET", "/api/matrix/status")
+        self.assertEqual(status, 502)
+
+    def test_matrix_timeout_is_reported_as_unavailable(self):
+        listening = socket.socket()
+        listening.bind(("127.0.0.1", 0))
+        listening.listen(1)
+        self.addCleanup(listening.close)
+        done = threading.Event()
+        self.addCleanup(done.set)
+
+        def stall():
+            conn, _ = listening.accept()
+            with conn:
+                conn.recv(4096)
+                done.wait(5)
+
+        thread = threading.Thread(target=stall, daemon=True)
+        thread.start()
+        server = self.start_wall(matrix_port=listening.getsockname()[1])
+        status, _, _ = self.request(server, "GET", "/api/matrix/status")
+        self.assertEqual(status, 502)
+        done.set()
+        thread.join(timeout=1)
+
+    def test_legacy_entry_point_does_not_open_an_unauthenticated_listener(self):
+        zmq = types.ModuleType("zmq")
+        zmq.Context = lambda: self.fail("legacy entry point attempted to open a listener")
+        psutil = types.ModuleType("psutil")
+        psutil.process_iter = lambda *args: []
+        up87 = types.ModuleType("up87")
+        up87.UP87Matrix = lambda: types.SimpleNamespace(start=lambda: None)
+        with patch.dict(sys.modules, {"zmq": zmq, "psutil": psutil, "up87": up87}):
+            with self.assertRaises(SystemExit):
+                runpy.run_path(str(ROOT / "wall-display/scripts/led/up87piper.py"), run_name="__main__")
+
+    def test_wall_renders_one_time_message_when_off_and_resumes_background_when_on(self):
+        frames = []
+        background_calls = []
+        submitted = []
+
+        class FakeCanvas:
+            def Clear(self):
+                pass
+
+            def SetImage(self, image, *args, **kwargs):
+                frames.append(image)
+
+        canvas = FakeCanvas()
+        matrix = types.SimpleNamespace(CreateFrameCanvas=lambda: canvas,
+                                       SwapOnVSync=lambda frame: canvas)
+        ledbase = types.ModuleType("ledbase")
+        ledbase.LedBase = type("LedBase", (), {"__init__": lambda self: setattr(self, "matrix", matrix)})
+
+        def drawer():
+            return types.SimpleNamespace(draw=lambda step: background_calls.append(step) or FakeImage())
+
+        stubs = {**_fake_pil(), "ledbase": ledbase}
+        for module_name, class_name in (("drawerUP87", "DrawerUP87"),
+                                        ("drawerYouTube", "DrawerYouTube"),
+                                        ("drawerClock", "DrawerClock")):
+            module = types.ModuleType(module_name)
+            setattr(module, class_name, drawer)
+            stubs[module_name] = module
+
+        class Decorator:
+            def __init__(self, text, image, literal=False):
+                submitted.append((text, literal))
+                self.remaining = 2
+
+            def decorate(self, image):
+                image.message = True
+                self.remaining -= 1
+                return self if self.remaining else None
+
+        decorator = types.ModuleType("decoratorText")
+        decorator.DecoratorText = Decorator
+        stubs["decoratorText"] = decorator
+        spec = importlib.util.spec_from_file_location("up87_test", ROOT / "wall-display/scripts/led/up87.py")
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, stubs):
+            spec.loader.exec_module(module)
+        self.assertIn("control", inspect.signature(module.UP87Matrix).parameters)
+
+        def run_frames(enabled):
+            self.control.set_enabled(enabled)
+            self.control.enqueue("[date]")
+            app = module.UP87Matrix(control=self.control)
+            count = []
+
+            def advance(seconds):
+                count.append(1)
+                if len(count) == 4:
+                    app.stop()
+
+            with patch.object(module.time, "sleep", side_effect=advance):
+                app.run()
+
+        run_frames(False)
+        self.assertEqual(background_calls, [])
+        self.assertEqual(submitted, [("[date]", True)])
+        self.assertTrue(getattr(frames[0], "message", False))
+        self.assertFalse(getattr(frames[-1], "message", False))
+        run_frames(True)
+        self.assertGreater(len(background_calls), 0)
+        self.assertEqual(submitted[-1], ("[date]", True))
+
+
+if __name__ == "__main__":
+    unittest.main()

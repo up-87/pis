@@ -1,0 +1,264 @@
+import hmac
+import http.client
+import ipaddress
+import json
+import os
+import queue
+import re
+import socket
+import stat
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+MAX_BODY = 4096
+
+
+class WallControl:
+    def __init__(self, state_path, queue_size=8):
+        self.state_path = Path(state_path)
+        self.lock = threading.Lock()
+        self.messages = queue.Queue(maxsize=queue_size)
+        try:
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            state = {"enabled": True}
+        if not isinstance(state, dict) or type(state.get("enabled")) is not bool:
+            raise ValueError("invalid display mode state")
+        self.enabled = state["enabled"]
+
+    def get_enabled(self):
+        with self.lock:
+            return self.enabled
+
+    def set_enabled(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("enabled must be a boolean")
+        with self.lock:
+            self.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix=".mode-", dir=str(self.state_path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as file:
+                    json.dump({"enabled": enabled}, file)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.replace(name, self.state_path)
+            finally:
+                if os.path.exists(name):
+                    os.unlink(name)
+            self.enabled = enabled
+
+    def enqueue(self, text):
+        if (not isinstance(text, str) or not text.strip() or len(text) > 200
+                or not text.isprintable()):
+            raise ValueError("text must be 1 to 200 printable characters")
+        try:
+            self.messages.put_nowait(text)
+            return True
+        except queue.Full:
+            return False
+
+    def next_message(self):
+        try:
+            return self.messages.get_nowait()
+        except queue.Empty:
+            return None
+
+
+def _read_config(path):
+    try:
+        path = Path(path)
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
+                or info.st_uid != os.geteuid()):
+            return None
+        config = json.loads(path.read_text(encoding="utf-8"))
+        bind = str(ipaddress.IPv4Address(config["bind_address"]))
+        port = config["port"]
+        hosts = config["allowed_hosts"]
+        token = config["token"]
+        matrix_token = config["matrix_token"]
+        matrix = urlsplit(config["matrix_url"])
+        matrix_ip = str(ipaddress.IPv4Address(matrix.hostname))
+        if (bind == "0.0.0.0" or type(port) is not int or not 0 <= port <= 65535
+                or not isinstance(hosts, list) or not hosts
+                or any(not isinstance(host, str) or not re.fullmatch(r"[a-zA-Z0-9.-]+", host) for host in hosts)
+                or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32,128}", token)
+                or not isinstance(matrix_token, str) or not re.fullmatch(r"[0-9a-f]{32,128}", matrix_token)
+                or token == matrix_token or matrix.scheme != "http" or not matrix.port
+                or matrix.username or matrix.password or matrix.path not in ("", "/")
+                or matrix.query or matrix.fragment):
+            return None
+        return {"bind_address": bind, "port": port, "allowed_hosts": [host.lower() for host in hosts],
+                "token": token, "matrix_token": matrix_token, "matrix_ip": matrix_ip,
+                "matrix_port": matrix.port}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+class _Server(HTTPServer):
+    def __init__(self, address, control, config):
+        super().__init__(address, _Handler)
+        self.control = control
+        self.config = config
+        self.deadlines = {}
+        self.thread = threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        self.thread.start()
+        self.stopped = False
+
+    def get_request(self):
+        sock, address = super().get_request()
+        sock.settimeout(2)
+        timer = threading.Timer(3, self._abort_request, args=(sock,))
+        timer.daemon = True
+        self.deadlines[sock] = timer
+        timer.start()
+        return sock, address
+
+    @staticmethod
+    def _abort_request(sock):
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def shutdown_request(self, request):
+        timer = self.deadlines.pop(request, None)
+        if timer is not None:
+            timer.cancel()
+        super().shutdown_request(request)
+
+    def stop(self):
+        if not self.stopped:
+            self.stopped = True
+            self.shutdown()
+            self.server_close()
+            self.thread.join()
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send(self, status, data, content_type="application/json"):
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError:
+            pass
+
+    def _reply(self, status, value):
+        self._send(status, json.dumps(value).encode("utf-8"))
+
+    def _valid_host_and_origin(self):
+        host = self.headers.get("Host", "")
+        try:
+            parsed = urlsplit("//" + host)
+            valid = (parsed.hostname in self.server.config["allowed_hosts"]
+                     and parsed.port == self.server.server_address[1]
+                     and not parsed.username and not parsed.password and not parsed.path
+                     and not parsed.query and not parsed.fragment)
+        except ValueError:
+            valid = False
+        origin = self.headers.get("Origin")
+        if not valid or (origin is not None and origin != "http://" + host):
+            self._reply(403, {"error": "forbidden"})
+            return False
+        return True
+
+    def _authorized(self):
+        token = self.headers.get("X-Display-Token", "")
+        if not hmac.compare_digest(token.encode("utf-8"), self.server.config["token"].encode("ascii")):
+            self._reply(401, {"error": "unauthorized"})
+            return False
+        return True
+
+    def _forward(self, method, action, body=None):
+        config = self.server.config
+        connection = http.client.HTTPConnection(config["matrix_ip"], config["matrix_port"], timeout=2)
+        headers = {"X-Display-Token": config["matrix_token"]}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body).encode("utf-8")
+        try:
+            connection.request(method, "/" + action, body=body, headers=headers)
+            response = connection.getresponse()
+            data = response.read(MAX_BODY + 1)
+            if len(data) > MAX_BODY:
+                raise ValueError("oversized response")
+            result = json.loads(data.decode("utf-8"))
+            if response.status not in (200, 202, 400, 429):
+                raise ValueError("matrix request failed")
+            self._reply(response.status, result)
+        except (OSError, ValueError, http.client.HTTPException):
+            self._reply(502, {"error": "matrix unavailable"})
+        finally:
+            connection.close()
+
+    def do_GET(self):
+        if not self._valid_host_and_origin():
+            return
+        if self.path == "/":
+            page = Path(__file__).with_name("control.html").read_bytes()
+            self._send(200, page, "text/html; charset=utf-8")
+        elif self._authorized():
+            if self.path == "/api/wall/status":
+                self._reply(200, {"enabled": self.server.control.get_enabled()})
+            elif self.path == "/api/matrix/status":
+                self._forward("GET", "status")
+            else:
+                self._reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._valid_host_and_origin() or not self._authorized():
+            return
+        try:
+            if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
+                raise ValueError("content type")
+            length = int(self.headers.get("Content-Length", ""))
+            if length < 0:
+                raise ValueError("content length")
+            if length > MAX_BODY:
+                self._reply(413, {"error": "request too large"})
+                return
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("invalid body")
+            paths = {"/api/wall/mode": ("wall", "mode"), "/api/wall/message": ("wall", "message"),
+                     "/api/matrix/mode": ("matrix", "mode"), "/api/matrix/message": ("matrix", "message")}
+            target, action = paths[self.path]
+            if action == "mode" and (set(body) != {"enabled"} or type(body["enabled"]) is not bool):
+                raise ValueError("invalid mode")
+            if action == "message" and set(body) != {"text"}:
+                raise ValueError("invalid message")
+            if target == "matrix":
+                self._forward("POST", action, body)
+            elif action == "mode":
+                self.server.control.set_enabled(body["enabled"])
+                self._reply(200, {"enabled": self.server.control.get_enabled()})
+            elif self.server.control.enqueue(body["text"]):
+                self._reply(202, {"queued": True})
+            else:
+                self._reply(429, {"error": "message queue full"})
+        except (ValueError, UnicodeError, KeyError):
+            self._reply(400, {"error": "invalid request"})
+        except socket.timeout:
+            self._reply(408, {"error": "request timed out"})
+        except OSError:
+            self._reply(500, {"error": "unable to save mode"})
+
+
+def start_server(control, config_path):
+    config = _read_config(config_path)
+    if config is None:
+        return None
+    return _Server((config["bind_address"], config["port"]), control, config)

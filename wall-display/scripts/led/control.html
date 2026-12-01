@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Display control</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
+    label { display: block; margin-top: 1rem; }
+    input, select, button { box-sizing: border-box; font: inherit; padding: .6rem; margin-top: .3rem; }
+    input, select { width: 100%; }
+    button { margin-right: .4rem; }
+    #result { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>Display control</h1>
+  <p>Home network only. This connection is not encrypted.</p>
+  <label for="token">Control password</label>
+  <input id="token" type="password" autocomplete="off">
+  <label for="target">Display</label>
+  <select id="target"><option value="wall">Wall</option><option value="matrix">Matrix</option></select>
+  <p><button id="status" type="button">Check mode</button><button id="on" type="button">Turn on</button><button id="off" type="button">Turn off</button></p>
+  <form id="message-form">
+    <label for="message">One-time message</label>
+    <input id="message" maxlength="200" required>
+    <button type="submit">Send message</button>
+  </form>
+  <p id="result" role="status" aria-live="polite"></p>
+  <script>
+    const result = document.getElementById('result');
+    async function send(action, body) {
+      const target = document.getElementById('target').value;
+      const token = document.getElementById('token').value;
+      result.textContent = 'Sending…';
+      try {
+        const headers = {'X-Display-Token': token};
+        if (body !== undefined) headers['Content-Type'] = 'application/json';
+        const response = await fetch('/api/' + target + '/' + action, {
+          method: body === undefined ? 'GET' : 'POST', headers,
+          body: body === undefined ? undefined : JSON.stringify(body), cache: 'no-store'
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'Request failed');
+        result.textContent = data.queued ? 'Message queued.' : 'Normal mode is ' + (data.enabled ? 'on.' : 'off.');
+      } catch (error) { result.textContent = 'Error: ' + error.message; }
+    }
+    document.getElementById('status').onclick = () => send('status');
+    document.getElementById('on').onclick = () => send('mode', {enabled: true});
+    document.getElementById('off').onclick = () => send('mode', {enabled: false});
+    document.getElementById('message-form').onsubmit = event => {
+      event.preventDefault();
+      send('message', {text: document.getElementById('message').value});
+    };
+  </script>
+</body>
+</html>
