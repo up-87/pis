@@ -21,7 +21,7 @@ class UP87Matrix(ledbase.LedBase):
             ]
 
     def __init__(self, control=None):
-        super().__init__()
+        super().__init__(drop_privileges=control is None)
         self.control = control
         self.textQueue = queue.Queue()
         self.textDecorator = None

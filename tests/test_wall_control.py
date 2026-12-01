@@ -231,7 +231,12 @@ class WallControlTests(unittest.TestCase):
         matrix = types.SimpleNamespace(CreateFrameCanvas=lambda: canvas,
                                        SwapOnVSync=lambda frame: canvas)
         ledbase = types.ModuleType("ledbase")
-        ledbase.LedBase = type("LedBase", (), {"__init__": lambda self: setattr(self, "matrix", matrix)})
+
+        def initialize_ledbase(self, drop_privileges=True):
+            self.matrix = matrix
+            self.drop_privileges = drop_privileges
+
+        ledbase.LedBase = type("LedBase", (), {"__init__": initialize_ledbase})
 
         def drawer():
             return types.SimpleNamespace(draw=lambda step: background_calls.append(step) or FakeImage())
@@ -267,6 +272,7 @@ class WallControlTests(unittest.TestCase):
             self.control.set_enabled(enabled)
             self.control.enqueue("[date]")
             app = module.UP87Matrix(control=self.control)
+            self.assertFalse(app.drop_privileges)
             count = []
 
             def advance(seconds):

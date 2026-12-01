@@ -107,6 +107,11 @@ Bind each listener to its specific home-network IPv4 address, reserve those
 addresses in your router, and configure your firewall to allow the wall port
 only from trusted clients and the matrix port only from the wall Pi. An
 authentication secret is not a substitute for network isolation or HTTPS.
+The controlled wall process disables the RGB-matrix driver's normal privilege
+drop so it can read the root-only configuration and persist mode state; its
+HTTP listener and renderer therefore run as root. A wall-process compromise
+could grant root access to that Pi, so keep the page on a trusted LAN and do
+not reuse its page password elsewhere.
 
 ### Configuration before an approved deployment
 

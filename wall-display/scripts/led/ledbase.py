@@ -9,7 +9,7 @@ from rgbmatrix import RGBMatrix, RGBMatrixOptions
 
 class LedBase(Thread):
     
-    def __init__(self):
+    def __init__(self, drop_privileges=True):
         Thread.__init__(self)
 
         options = RGBMatrixOptions()
@@ -27,6 +27,7 @@ class LedBase(Thread):
         options.pixel_mapper_config = ""
 
         options.gpio_slowdown = 2
+        options.drop_privileges = drop_privileges
 
         self.matrix = RGBMatrix(options = options)
 

@@ -162,6 +162,45 @@ class DisplayRegressionTests(unittest.TestCase):
         decorator = self.decorator_text.DecoratorText("[date]", FakeImage(), literal=True)
         self.assertEqual(decorator.text, "[date]")
 
+    def test_wall_driver_privilege_drop_is_enabled_by_default_and_configurable(self):
+        options = types.SimpleNamespace()
+        with patch.object(self.ledbase, "RGBMatrixOptions", return_value=options):
+            with patch.object(self.ledbase, "RGBMatrix", return_value=object()):
+                self.ledbase.LedBase()
+                self.assertEqual(options.drop_privileges, True)
+                self.ledbase.LedBase(drop_privileges=False)
+                self.assertEqual(options.drop_privileges, False)
+
+    def test_controlled_wall_worker_disables_driver_privilege_drop(self):
+        ledbase_module = types.ModuleType("ledbase")
+        ledbase_module.LedBase = self.ledbase.LedBase
+
+        class FakeDrawer:
+            def __init__(self):
+                pass
+
+            def draw(self, step):
+                return FakeImage()
+
+        class FakeDecoratorText:
+            def __init__(self, *args, **kwargs):
+                pass
+
+        stubs = {
+            **_fake_pil(),
+            "ledbase": ledbase_module,
+            "drawerUP87": types.SimpleNamespace(DrawerUP87=FakeDrawer),
+            "drawerYouTube": types.SimpleNamespace(DrawerYouTube=FakeDrawer),
+            "drawerClock": types.SimpleNamespace(DrawerClock=FakeDrawer),
+            "decoratorText": types.SimpleNamespace(DecoratorText=FakeDecoratorText),
+        }
+        module = _load_module("test_controlled_up87", Path("wall-display/scripts/led/up87.py"), stubs)
+        options = types.SimpleNamespace()
+        with patch.object(self.ledbase, "RGBMatrixOptions", return_value=options):
+            with patch.object(self.ledbase, "RGBMatrix", return_value=object()):
+                module.UP87Matrix(control=object())
+        self.assertEqual(options.drop_privileges, False)
+
     def test_wall_worker_failure_exits_with_nonzero_status(self):
         class FailedWorker:
             def __init__(self):
