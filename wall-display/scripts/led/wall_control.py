@@ -49,6 +49,7 @@ class WallControl:
         self.gallery_dir = (Path(gallery_dir) if gallery_dir is not None
                             else self.state_path.parent / "wall-gallery")
         self.lock = threading.Lock()
+        self.gallery_lock = threading.Lock()  # disk IO stays off the display loop's lock
         self.messages = queue.Queue(maxsize=queue_size)
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -132,12 +133,12 @@ class WallControl:
         return [picture_id for _, picture_id in entries]
 
     def gallery_list(self):
-        with self.lock:
+        with self.gallery_lock:
             return self._gallery_entries()
 
     def gallery_load(self, picture_id):
         path = self._gallery_path(picture_id)
-        with self.lock:
+        with self.gallery_lock:
             try:
                 info = path.lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_size != PICTURE_BYTES:
@@ -152,7 +153,7 @@ class WallControl:
     def gallery_save(self, pixels):
         if type(pixels) is not bytes or len(pixels) != PICTURE_BYTES:
             raise ValueError("picture must be 128x64 RGB bytes")
-        with self.lock:
+        with self.gallery_lock:
             if len(self._gallery_entries()) >= GALLERY_LIMIT:
                 raise GalleryFull()
             picture_id = secrets.token_hex(8)
@@ -171,7 +172,7 @@ class WallControl:
 
     def gallery_delete(self, picture_id):
         path = self._gallery_path(picture_id)
-        with self.lock:
+        with self.gallery_lock:
             try:
                 path.unlink()
             except FileNotFoundError:

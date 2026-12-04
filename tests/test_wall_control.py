@@ -296,6 +296,23 @@ class WallControlTests(TLSFixture, unittest.TestCase):
                 self.control.gallery_delete(bad)
         self.assertTrue(outside.exists())
 
+    def test_gallery_disk_work_does_not_block_display_state(self):
+        free = []
+
+        def display_lock_free(*args, **kwargs):
+            acquired = self.control.lock.acquire(blocking=False)
+            if acquired:
+                self.control.lock.release()
+            free.append(acquired)
+
+        with patch.object(self.wall.os, "fsync", side_effect=display_lock_free):
+            picture_id = self.control.gallery_save(bytes(self.wall.PICTURE_BYTES))
+        real_read = Path.read_bytes
+        with patch.object(self.wall.Path, "read_bytes",
+                          lambda path: display_lock_free() or real_read(path)):
+            self.control.gallery_load(picture_id)
+        self.assertEqual(free, [True, True])
+
     def test_gallery_is_capped(self):
         for _ in range(self.wall.GALLERY_LIMIT):
             self.control.gallery_save(bytes(self.wall.PICTURE_BYTES))
