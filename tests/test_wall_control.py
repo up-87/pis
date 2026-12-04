@@ -23,7 +23,8 @@ from test_display_regressions import FakeImage, _fake_pil
 ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT / "wall-display/scripts/led/wall_control.py"
 TOKEN = "b" * 40
-PIX = base64.b64encode(bytes(24576)).decode()
+PICTURE_SIZE = 128 * 64 * 3
+PIX = base64.b64encode(bytes(PICTURE_SIZE)).decode()
 
 
 class WallControlTests(TLSFixture, unittest.TestCase):
@@ -487,33 +488,45 @@ class WallControlTests(TLSFixture, unittest.TestCase):
             with self.assertRaises(SystemExit):
                 runpy.run_path(str(ROOT / "wall-display/scripts/led/up87piper.py"), run_name="__main__")
 
-    def test_wall_renders_one_time_message_when_off_and_resumes_background_when_on(self):
-        frames = []
-        background_calls = []
-        submitted = []
+    def _load_up87(self):
+        rig = types.SimpleNamespace(frames=[], background_calls=[], submitted=[], built=[])
 
         class FakeCanvas:
             def Clear(self):
                 pass
 
             def SetImage(self, image, *args, **kwargs):
-                frames.append(image)
+                rig.frames.append(image)
+
+        class FakePicture:
+            def __init__(self, raw, original=None):
+                self.raw = raw
+                self.original = original
+
+            def copy(self):
+                return FakePicture(self.raw, self)
 
         canvas = FakeCanvas()
-        matrix = types.SimpleNamespace(CreateFrameCanvas=lambda: canvas,
-                                       SwapOnVSync=lambda frame: canvas)
+        rig.matrix = types.SimpleNamespace(CreateFrameCanvas=lambda: canvas,
+                                           SwapOnVSync=lambda frame: canvas, brightness=20)
         ledbase = types.ModuleType("ledbase")
 
         def initialize_ledbase(self, drop_privileges=True):
-            self.matrix = matrix
+            self.matrix = rig.matrix
             self.drop_privileges = drop_privileges
 
         ledbase.LedBase = type("LedBase", (), {"__init__": initialize_ledbase})
 
         def drawer():
-            return types.SimpleNamespace(draw=lambda step: background_calls.append(step) or FakeImage())
+            return types.SimpleNamespace(draw=lambda step: rig.background_calls.append(step) or FakeImage())
+
+        def frombytes(mode, size, data):
+            self.assertEqual((mode, size), ("RGB", (128, 64)))
+            rig.built.append(data)
+            return FakePicture(data)
 
         stubs = {**_fake_pil(), "ledbase": ledbase}
+        stubs["PIL.Image"].frombytes = frombytes
         for module_name, class_name in (("drawerUP87", "DrawerUP87"),
                                         ("drawerYouTube", "DrawerYouTube"),
                                         ("drawerClock", "DrawerClock")):
@@ -523,7 +536,7 @@ class WallControlTests(TLSFixture, unittest.TestCase):
 
         class Decorator:
             def __init__(self, text, image, literal=False):
-                submitted.append((text, literal))
+                rig.submitted.append((text, literal))
                 self.remaining = 2
 
             def decorate(self, image):
@@ -535,35 +548,96 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         decorator.DecoratorText = Decorator
         stubs["decoratorText"] = decorator
         spec = importlib.util.spec_from_file_location("up87_test", ROOT / "wall-display/scripts/led/up87.py")
-        module = importlib.util.module_from_spec(spec)
+        rig.module = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, stubs):
-            spec.loader.exec_module(module)
-        self.assertIn("control", inspect.signature(module.UP87Matrix).parameters)
+            spec.loader.exec_module(rig.module)
+        rig.is_picture = lambda image: isinstance(image, FakePicture)
 
-        def run_frames(enabled):
-            self.control.set_enabled(enabled)
-            self.control.enqueue("[date]")
-            app = module.UP87Matrix(control=self.control)
+        def run_frames(count=4, on_frame=None):
+            app = rig.module.UP87Matrix(control=self.control)
             self.assertFalse(app.drop_privileges)
-            count = []
+            done = []
 
             def advance(seconds):
-                count.append(1)
-                if len(count) == 4:
+                done.append(1)
+                if on_frame is not None:
+                    on_frame(len(done))
+                if len(done) == count:
                     app.stop()
 
-            with patch.object(module.time, "sleep", side_effect=advance):
+            with patch.object(rig.module.time, "sleep", side_effect=advance):
                 app.run()
 
-        run_frames(False)
-        self.assertEqual(background_calls, [])
-        self.assertEqual(submitted, [("[date]", True)])
-        self.assertTrue(getattr(frames[0], "message", False))
-        self.assertFalse(getattr(frames[-1], "message", False))
-        run_frames(True)
-        self.assertGreater(len(background_calls), 0)
-        self.assertEqual(submitted[-1], ("[date]", True))
+        rig.run_frames = run_frames
+        return rig
 
+    def test_wall_renders_one_time_message_when_off_and_resumes_background_when_on(self):
+        rig = self._load_up87()
+        self.assertIn("control", inspect.signature(rig.module.UP87Matrix).parameters)
+        self.control.set_enabled(False)
+        self.control.enqueue("[date]")
+        rig.run_frames()
+        self.assertEqual(rig.background_calls, [])
+        self.assertEqual(rig.submitted, [("[date]", True)])
+        self.assertTrue(getattr(rig.frames[0], "message", False))
+        self.assertFalse(getattr(rig.frames[-1], "message", False))
+        self.control.set_enabled(True)
+        self.control.enqueue("[date]")
+        rig.run_frames()
+        self.assertGreater(len(rig.background_calls), 0)
+        self.assertEqual(rig.submitted[-1], ("[date]", True))
+
+    def test_wall_shows_picture_with_text_over_it_when_off(self):
+        rig = self._load_up87()
+        pixels = bytes(PICTURE_SIZE)
+        self.control.set_enabled(False)
+        self.control.show_picture(pixels, None)
+        self.control.enqueue("hi")
+        rig.run_frames()
+        self.assertEqual(rig.background_calls, [])
+        self.assertTrue(all(rig.is_picture(frame) for frame in rig.frames))
+        self.assertEqual(rig.built, [pixels])
+        self.assertTrue(getattr(rig.frames[0], "message", False))
+        self.assertFalse(getattr(rig.frames[0].original, "message", False))
+        self.assertFalse(getattr(rig.frames[-1], "message", False))
+
+    def test_wall_picture_pauses_rotation_and_resumes_after_expiry(self):
+        rig = self._load_up87()
+        clock = [0.0]
+        with patch.object(self.wall.time, "monotonic", side_effect=lambda: clock[0]):
+            self.control.show_picture(bytes(PICTURE_SIZE), 1)
+
+            def expire(frame):
+                if frame == 2:
+                    clock[0] = 5.0
+
+            rig.run_frames(on_frame=expire)
+        self.assertEqual([rig.is_picture(frame) for frame in rig.frames], [True, True, False, False])
+        self.assertEqual(rig.background_calls, [0, 1])
+
+    def test_wall_returns_to_dark_after_picture_when_off(self):
+        rig = self._load_up87()
+        clock = [0.0]
+        self.control.set_enabled(False)
+        with patch.object(self.wall.time, "monotonic", side_effect=lambda: clock[0]):
+            self.control.show_picture(bytes(PICTURE_SIZE), 1)
+
+            def expire(frame):
+                if frame == 2:
+                    clock[0] = 5.0
+
+            rig.run_frames(on_frame=expire)
+        self.assertEqual([rig.is_picture(frame) for frame in rig.frames], [True, True, False, False])
+        self.assertEqual(rig.background_calls, [])
+
+    def test_wall_applies_brightness_changes(self):
+        rig = self._load_up87()
+        self.control.set_brightness(70)
+        applied = []
+        rig.run_frames(on_frame=lambda frame: applied.append(rig.matrix.brightness)
+                       or (frame == 2 and self.control.set_brightness(30)))
+        self.assertEqual(applied[0], 70)
+        self.assertEqual(rig.matrix.brightness, 30)
 
 if __name__ == "__main__":
     unittest.main()
