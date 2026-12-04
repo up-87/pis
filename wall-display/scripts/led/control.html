@@ -124,6 +124,9 @@
       preview.clearRect(0, 0, WIDTH, HEIGHT);
       if (canvas) preview.drawImage(canvas, 0, 0);
     }
+    function uploadOrNothing() {
+      return crop.hasImage() ? {kind: 'upload'} : null;
+    }
     function setPicked(next) {
       if (picked && picked.tile) picked.tile.classList.remove('selected');
       picked = next;
@@ -144,6 +147,7 @@
     $('picture-file').onchange = async () => {
       const file = $('picture-file').files[0];
       if (!file) return;
+      $('picture-file').value = '';  // so choosing the same file again fires change
       try {
         await crop.load(file);
         setPicked({kind: 'upload'});
@@ -212,7 +216,8 @@
         pendingDelete = {id, tile};
         $('delete-dialog').showModal();
       };
-      tile.onclick = () => setPicked({kind: 'gallery', id, canvas, tile});
+      tile.onclick = () => setPicked(picked && picked.tile === tile ? uploadOrNothing()
+                                                                    : {kind: 'gallery', id, canvas, tile});
       tile.append(canvas, remove);
       request('/api/wall/gallery/' + id).then(data => drawPixels(canvas, data.pixels),
                                                 () => tile.remove());
@@ -238,7 +243,7 @@
       const data = await send('/api/wall/gallery/delete', {id: target.id}, () => 'Picture deleted.');
       if (!data) return;
       target.tile.remove();
-      if (picked && picked.kind === 'gallery' && picked.id === target.id) setPicked(null);
+      if (picked && picked.kind === 'gallery' && picked.id === target.id) setPicked(uploadOrNothing());
     };
   </script>
 </body>

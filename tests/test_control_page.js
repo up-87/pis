@@ -150,8 +150,10 @@ const body = request => JSON.parse(request.options.body);
   // Upload, crop, rotate and send with a duration and saving.
   const file = {name: 'photo.jpg'};
   el('picture-file').files = [file];
+  el('picture-file').value = 'C:\fakepath\photo.jpg';
   await fire(el('picture-file'), 'change');
   assert.strictEqual(crops[0].loaded, file);
+  assert.strictEqual(el('picture-file').value, '', 'choosing the same file again must fire change');
   assert.strictEqual(el('show-picture').disabled, false);
   fire(el('rotate'), 'click');
   assert.strictEqual(crops[0].rotations, 1);
@@ -213,6 +215,14 @@ const body = request => JSON.parse(request.options.body);
   assert.deepStrictEqual(body(last()), {gallery: ids[0], seconds: 10});
   assert.strictEqual(el('result').textContent, 'Picture shown for 10 s.');
 
+  // Tapping the selected tile again returns to the cropped upload.
+  fire(tile, 'click');
+  assert.strictEqual(el('crop-area').hidden, false);
+  assert.strictEqual(el('save-row').hidden, false);
+  assert.strictEqual(el('show-picture').disabled, false);
+  fire(tile, 'click');
+  assert.strictEqual(el('crop-area').hidden, true);
+
   // Delete asks in the page first; cancel sends nothing.
   const deleteButton = tile.children.find(child => child.tagName === 'BUTTON');
   const before = requests.length;
@@ -228,7 +238,9 @@ const body = request => JSON.parse(request.options.body);
   assert.deepStrictEqual(body(last()), {id: ids[0]});
   assert.strictEqual(el('delete-dialog').open, false);
   assert.strictEqual(grid.children.length, 1);
-  assert.strictEqual(el('show-picture').disabled, true);
+  // Deleting the selected picture falls back to the cropped upload, still sendable.
+  assert.strictEqual(el('crop-area').hidden, false);
+  assert.strictEqual(el('show-picture').disabled, false);
 
   // Choosing a new file returns to upload mode.
   await fire(el('picture-file'), 'change');
