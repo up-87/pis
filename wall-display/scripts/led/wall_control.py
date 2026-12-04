@@ -4,6 +4,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import socket
 import ssl
 import stat
@@ -21,13 +22,22 @@ DEFAULT_BRIGHTNESS = 20
 MAX_PICTURE_SECONDS = 86400
 
 
+GALLERY_LIMIT = 50
+
+
+class GalleryFull(Exception):
+    pass
+
+
 def _valid_brightness(value):
     return type(value) is int and 1 <= value <= 100
 
 
 class WallControl:
-    def __init__(self, state_path, queue_size=8):
+    def __init__(self, state_path, gallery_dir=None, queue_size=8):
         self.state_path = Path(state_path)
+        self.gallery_dir = (Path(gallery_dir) if gallery_dir is not None
+                            else self.state_path.parent / "wall-gallery")
         self.lock = threading.Lock()
         self.messages = queue.Queue(maxsize=queue_size)
         try:
@@ -97,6 +107,69 @@ class WallControl:
                 self.picture = None
                 self.picture_deadline = None
             return self.picture
+
+    def _gallery_path(self, picture_id):
+        if not isinstance(picture_id, str) or not re.fullmatch(r"[0-9a-f]{16}", picture_id):
+            raise KeyError(picture_id)
+        return self.gallery_dir / (picture_id + ".rgb")
+
+    def _gallery_entries(self):
+        self.gallery_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        entries = []
+        for path in self.gallery_dir.iterdir():
+            if path.suffix != ".rgb" or not re.fullmatch(r"[0-9a-f]{16}", path.stem):
+                continue
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_size == PICTURE_BYTES:
+                entries.append((info.st_mtime, path.stem))
+        entries.sort(reverse=True)
+        return [picture_id for _, picture_id in entries]
+
+    def gallery_list(self):
+        with self.lock:
+            return self._gallery_entries()
+
+    def gallery_load(self, picture_id):
+        path = self._gallery_path(picture_id)
+        with self.lock:
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size != PICTURE_BYTES:
+                    raise KeyError(picture_id)
+                pixels = path.read_bytes()
+            except FileNotFoundError:
+                raise KeyError(picture_id)
+        if len(pixels) != PICTURE_BYTES:
+            raise KeyError(picture_id)
+        return pixels
+
+    def gallery_save(self, pixels):
+        if type(pixels) is not bytes or len(pixels) != PICTURE_BYTES:
+            raise ValueError("picture must be 128x64 RGB bytes")
+        with self.lock:
+            if len(self._gallery_entries()) >= GALLERY_LIMIT:
+                raise GalleryFull()
+            picture_id = secrets.token_hex(8)
+            fd, name = tempfile.mkstemp(prefix=".pic-", dir=str(self.gallery_dir))
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as file:
+                    file.write(pixels)
+                    file.flush()
+                    os.fsync(file.fileno())
+                os.replace(name, self.gallery_dir / (picture_id + ".rgb"))
+            finally:
+                if os.path.exists(name):
+                    os.unlink(name)
+            return picture_id
+
+    def gallery_delete(self, picture_id):
+        path = self._gallery_path(picture_id)
+        with self.lock:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                raise KeyError(picture_id)
 
     def enqueue(self, text):
         if (not isinstance(text, str) or not text.strip() or len(text) > 200

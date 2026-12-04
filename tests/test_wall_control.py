@@ -2,7 +2,9 @@ import http.client
 import importlib.util
 import inspect
 import json
+import os
 import runpy
+import stat
 import socket
 import sys
 import tempfile
@@ -262,6 +264,51 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         before = sorted(p.name for p in self.root.rglob("*"))
         self.control.show_picture(bytes(self.wall.PICTURE_BYTES), None)
         self.assertEqual(sorted(p.name for p in self.root.rglob("*")), before)
+
+    def test_gallery_save_list_load_delete(self):
+        size = self.wall.PICTURE_BYTES
+        first = self.control.gallery_save(bytes(size))
+        second = self.control.gallery_save(b"\x01" * size)
+        gallery = self.root / "wall-gallery"
+        os.utime(gallery / (first + ".rgb"), (1, 1))
+        self.assertRegex(first, r"^[0-9a-f]{16}$")
+        self.assertEqual(self.control.gallery_list(), [second, first])
+        self.assertEqual(self.control.gallery_load(second), b"\x01" * size)
+        self.assertEqual(stat.S_IMODE(gallery.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((gallery / (first + ".rgb")).stat().st_mode), 0o600)
+        self.control.gallery_delete(first)
+        self.assertEqual(self.control.gallery_list(), [second])
+        with self.assertRaises(KeyError):
+            self.control.gallery_load(first)
+        with self.assertRaises(ValueError):
+            self.control.gallery_save(b"short")
+
+    def test_gallery_rejects_bad_ids_without_touching_files(self):
+        outside = self.root / "secret.rgb"
+        outside.write_bytes(bytes(self.wall.PICTURE_BYTES))
+        for bad in ("../secret", "ABCDEF0123456789", "abc", "", None, 7, "0123456789abcdef/"):
+            with self.assertRaises(KeyError):
+                self.control.gallery_load(bad)
+            with self.assertRaises(KeyError):
+                self.control.gallery_delete(bad)
+        self.assertTrue(outside.exists())
+
+    def test_gallery_is_capped(self):
+        for _ in range(self.wall.GALLERY_LIMIT):
+            self.control.gallery_save(bytes(self.wall.PICTURE_BYTES))
+        with self.assertRaises(self.wall.GalleryFull):
+            self.control.gallery_save(bytes(self.wall.PICTURE_BYTES))
+        self.assertEqual(len(self.control.gallery_list()), 50)
+
+    def test_gallery_ignores_stray_and_wrong_size_files(self):
+        good = self.control.gallery_save(bytes(self.wall.PICTURE_BYTES))
+        gallery = self.root / "wall-gallery"
+        (gallery / ".pic-tmp123").write_bytes(b"x")
+        (gallery / "0123456789abcdef.rgb").write_bytes(b"short")
+        (gallery / "notes.txt").write_text("x", encoding="utf-8")
+        self.assertEqual(self.control.gallery_list(), [good])
+        with self.assertRaises(KeyError):
+            self.control.gallery_load("0123456789abcdef")
 
     def test_literal_messages_queue_and_full_response(self):
         server = self.start_wall()
