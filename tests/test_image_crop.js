@@ -92,7 +92,7 @@ const dispatch = (target, type, event) => (target.listeners[type] || []).forEach
   const sy = () => { const out = instance.toCanvas(); return out.draws[0][2]; };
   assert.strictEqual(sy(), 100);
   const defaultCanvas = instance.toCanvas();
-  assert.strictEqual(defaultCanvas.smoothings[0], false, 'default is nearest-neighbor');
+  assert.deepStrictEqual([...defaultCanvas.puts[0].data.subarray(0, 4)], [50, 50, 50, 255], 'default is full anti-aliasing');
   const crispCanvas = instance.toCanvas(0);
   assert.strictEqual(crispCanvas.smoothings[0], false, 'zero strength uses nearest-neighbor rendering');
   const smoothCanvas = instance.toCanvas(100);

@@ -274,7 +274,7 @@ For the wall only, the page can also:
   once a picture is picked), drag it inside the 2:1 frame, zoom with
   pinch, mouse wheel or the slider, and rotate it clockwise in 90° steps with
   the ↻ button beside the slider. Set anti-aliasing strength from 0% (crisp
-  nearest-neighbor pixels, the default) to 100% (supersampled smoothing); the
+  nearest-neighbor pixels) to 100% (supersampled smoothing, the default); the
   crop frame shows the result immediately and the selected rendering is sent
   to the wall. The visible difference depends on the image, zoom and browser
   resampling. Transparent pixels are shown and sent over black. This control is

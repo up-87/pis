@@ -143,7 +143,7 @@
     let source = null;    // base rotated by quarterTurns
     let quarterTurns = 0;
     let view = null;
-    let previewStrength = 0;
+    let previewStrength = 100;
     const pointers = new Map();
     let pinch = null;
 
@@ -327,7 +327,7 @@
         rebuildSource();
       },
       toCanvas(antiAliasStrength) {
-        return renderOutput(antiAliasStrength === undefined ? 0 : antiAliasStrength);
+        return renderOutput(antiAliasStrength === undefined ? 100 : antiAliasStrength);
       },
       setAntiAliasStrength(strength) {
         previewStrength = strength;

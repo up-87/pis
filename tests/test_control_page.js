@@ -305,7 +305,7 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(el('show-picture').disabled, false);
   assert.strictEqual(crops[0].frameStrength, 0, 'the newly revealed crop frame is rendered at the selected strength');
   assert.ok(/id="antialias-strength"[^>]*type="range"/.test(html));
-  assert.ok(/id="antialias-strength"[^>]*value="0"/.test(html));
+  assert.ok(/id="antialias-strength"[^>]*value="100"/.test(html));
   const requestsBeforeAntialias = requests.length;
   el('antialias-strength').value = '40';
   fire(el('antialias-strength'), 'input');
