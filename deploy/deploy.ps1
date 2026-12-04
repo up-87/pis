@@ -393,6 +393,7 @@ if file_list.is_symlink() or (file_list.exists() and not file_list.is_file()):
 sudo -n install -o root -g root -m 0755 $remoteHelper /usr/local/sbin/pis-display-deploy
 sudo -n install -o root -g root -m 0644 $remoteList /usr/local/share/pis-display-deploy/file-lists.json
 "@.Trim()
+        $installCommand = $installCommand.Replace("`r`n", "`n")
         $encodedInstall = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($installCommand))
         Invoke-Remote -Command "printf %s $encodedInstall | base64 -d | sh"
     }
