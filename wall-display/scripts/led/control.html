@@ -11,10 +11,12 @@
     input, select, button { box-sizing: border-box; font: inherit; padding: .6rem; margin-top: .3rem; }
     input, select { width: 100%; }
     input[type=checkbox] { width: auto; margin-right: .4rem; }
+    input[type=color] { width: 5rem; height: 2.6rem; padding: .15rem; cursor: pointer; }
+    .color-row { display: flex; align-items: center; gap: .6rem; }
+    .color-row output { font-family: ui-monospace, monospace; margin-top: .3rem; }
     button { margin-right: .4rem; }
     h2 { font-size: 1.15rem; margin-top: 2rem; }
     #result { white-space: pre-wrap; }
-    #preview { display: block; width: 256px; max-width: 100%; aspect-ratio: 2 / 1; image-rendering: pixelated; background: #000; margin-top: .6rem; }
     .tabs { display: flex; margin-top: 1rem; border-bottom: 2px solid #ccc; }
     .tabs button { flex: 1; margin: 0 0 -2px; padding: .7rem; border: none; border-bottom: 3px solid transparent; background: none; cursor: pointer; font-weight: 600; color: #666; }
     .tabs button[aria-selected="true"] { color: inherit; border-bottom-color: #2a7; }
@@ -71,8 +73,10 @@
       <label><input id="message-loop" type="checkbox"> Loop message</label>
       <div id="wall-text-options">
         <label for="text-size">Text size</label><input id="text-size" type="number" min="15" max="48" value="15" required>
-        <label for="text-color">Text color</label><input id="text-color" type="color" value="#000000">
-        <label for="bar-color">Bar color</label><input id="bar-color" type="color" value="#ffffff">
+        <label for="text-color">Text color</label>
+        <div class="color-row"><input id="text-color" type="color" value="#000000"><output id="text-color-value" for="text-color">#000000</output></div>
+        <label for="bar-color">Bar color</label>
+        <div class="color-row"><input id="bar-color" type="color" value="#ffffff"><output id="bar-color-value" for="bar-color">#ffffff</output></div>
         <label><input id="bar-visible" type="checkbox" checked> Show text bar</label>
       </div>
       <button type="submit">Send message</button>
@@ -95,7 +99,6 @@
           <output id="antialias-value" for="antialias-strength">0%</output>
         </div>
       </div>
-      <canvas id="preview" width="128" height="64" aria-label="Preview at wall size"></canvas>
       <label for="seconds">Show for (seconds)</label>
       <input id="seconds" type="number" min="1" max="86400" step="1" value="30">
       <label><input id="keep" type="checkbox">Keep until the next control</label>
@@ -177,7 +180,11 @@
       }
       control('message', body);
     };
-    $('stop-text').onclick = () => send('/api/' + display + '/message/stop', {}, () => 'Text stopped.');
+    for (const id of ['text-color', 'bar-color']) {
+      $(id).oninput = () => { $(id + '-value').textContent = $(id).value; };
+      if ($(id).value) $(id).oninput();  // browsers may restore a different value on reload
+    }
+    $('stop-text').onclick =() => send('/api/' + display + '/message/stop', {}, () => 'Text stopped.');
     let display = 'wall';
     let content = 'message';
     function selectContent(next) {
@@ -233,11 +240,6 @@
     let picked = null;  // {kind: 'upload'} or {kind: 'gallery', id, canvas, tile}
     let clip = null;    // {kind: 'upload', blob, thumbnail} or {kind: 'gallery', id, tile}
     let uploadedClip = null;
-    const preview = $('preview').getContext('2d');
-    function drawPreview(canvas) {
-      preview.clearRect(0, 0, WIDTH, HEIGHT);
-      if (canvas) preview.drawImage(canvas, 0, 0);
-    }
     function uploadOrNothing() {
       return crop.hasImage() ? {kind: 'upload'} : null;
     }
@@ -255,12 +257,8 @@
       $('picture-controls').hidden = picked === null;
       $('show-picture').disabled = picked === null;
       if (picked && picked.kind === 'upload') crop.setAntiAliasStrength(Number($('antialias-strength').value));
-      drawPreview(picked === null ? null : gallery ? picked.canvas : uploadCanvas());
     }
-    const crop = ImageCrop.create($('crop'), {
-      width: WIDTH, height: HEIGHT,
-      onChange: () => { if (picked && picked.kind === 'upload') drawPreview(uploadCanvas()); }
-    });
+    const crop = ImageCrop.create($('crop'), {width: WIDTH, height: HEIGHT});
     setPicked(null);
     $('gallery').hidden = true;
     selectDisplay('wall');
@@ -276,7 +274,6 @@
     $('antialias-strength').oninput = () => {
       $('antialias-value').textContent = $('antialias-strength').value + '%';
       crop.setAntiAliasStrength(Number($('antialias-strength').value));
-      if (picked && picked.kind === 'upload') drawPreview(uploadCanvas());
     };
     $('keep').onchange = () => { $('seconds').disabled = $('keep').checked; };
 

@@ -13,13 +13,13 @@ assert.ok(!/id="text-invert"/.test(html), 'the page does not expose Matrix text 
 assert.ok(/\.mode-controls #reset\s*\{\s*margin-left:\s*auto;/.test(html),
           'Reset is right aligned beside the mode buttons');
 assert.ok(html.indexOf('id="off"') < html.indexOf('id="reset"'), 'Reset follows Turn off');
+assert.ok(!html.includes('id="preview"'), 'the crop frame shows the result; no separate preview canvas');
 // `label { display: block }` would otherwise override the hidden attribute.
 assert.ok(/\[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}/.test(html), 'hidden must win over display rules');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 
 const PICTURE_BYTES = 128 * 64 * 3;
 const drawn = [];
-const previewDraws = [];
 let rgbaPixel = [1, 2, 3, 255];
 const ctx = {
   getImageData: () => {
@@ -29,7 +29,7 @@ const ctx = {
   },
   createImageData: (w, h) => ({data: new Uint8ClampedArray(w * h * 4)}),
   putImageData: image => drawn.push(image),
-  drawImage: (...args) => previewDraws.push(args),
+  drawImage: () => {},
   clearRect: () => {}
 };
 
@@ -63,8 +63,8 @@ const crops = [];
 const ImageCrop = {
   create(container, options) {
     const crop = {container, options, loaded: null, rotations: 0, strengths: [],
-      load: async file => { crop.loaded = file; options.onChange(); },
-      rotate() { crop.rotations++; options.onChange(); },
+      load: async file => { crop.loaded = file; if (options.onChange) options.onChange(); },
+      rotate() { crop.rotations++; if (options.onChange) options.onChange(); },
       hasImage: () => crop.loaded !== null,
       clear() { crop.loaded = null; },
       setAntiAliasStrength(strength) { crop.frameStrength = strength; },
@@ -240,8 +240,16 @@ const body = request => JSON.parse(request.options.body);
   fire(el('tab-wall'), 'click');
   el('message-loop').checked = true;
   el('text-size').value = '30';
+  // Color swatches are sized explicitly (text padding would squash them) and show their hex value.
+  assert.ok(/input\[type=color\]\s*\{[^}]*height:/.test(html), 'color inputs need an explicit height');
+  assert.ok(/<output id="text-color-value"[^>]*>#000000<\/output>/.test(html));
+  assert.ok(/<output id="bar-color-value"[^>]*>#ffffff<\/output>/.test(html));
   el('text-color').value = '#123456';
+  fire(el('text-color'), 'input');
   el('bar-color').value = '#abcdef';
+  fire(el('bar-color'), 'input');
+  assert.strictEqual(el('text-color-value').textContent, '#123456');
+  assert.strictEqual(el('bar-color-value').textContent, '#abcdef');
   el('bar-visible').checked = false;
   fire(el('message-form'), 'submit');
   await flush();
@@ -295,19 +303,15 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(el('picture-controls').hidden, false);
   assert.strictEqual(el('picture-file').value, '', 'choosing the same file again must fire change');
   assert.strictEqual(el('show-picture').disabled, false);
-  assert.strictEqual(crops[0].strengths[crops[0].strengths.length - 1], 0);
   assert.strictEqual(crops[0].frameStrength, 0, 'the newly revealed crop frame is rendered at the selected strength');
   assert.ok(/id="antialias-strength"[^>]*type="range"/.test(html));
   assert.ok(/id="antialias-strength"[^>]*value="0"/.test(html));
-  const previewBeforeAntialias = previewDraws.length;
   const requestsBeforeAntialias = requests.length;
   el('antialias-strength').value = '40';
   fire(el('antialias-strength'), 'input');
   assert.strictEqual(crops[0].frameStrength, 40);
   assert.strictEqual(el('antialias-value').textContent, '40%');
-  assert.strictEqual(crops[0].strengths[crops[0].strengths.length - 1], 40);
-  assert.ok(previewDraws.length > previewBeforeAntialias, 'changing strength redraws the upload preview');
-  assert.strictEqual(requests.length, requestsBeforeAntialias, 'preview adjustment does not send a request');
+  assert.strictEqual(requests.length, requestsBeforeAntialias, 'strength adjustment does not send a request');
   el('seconds').value = '45';
   el('save').checked = true;
   await fire(el('show-picture'), 'click');

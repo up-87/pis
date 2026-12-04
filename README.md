@@ -270,12 +270,12 @@ request a whole-Pi reboot, so keep it restricted to the trusted home network.
 
 For the wall only, the page can also:
 
-- **Show a picture.** Choose a photo (the crop, preview and duration controls
-  appear once a picture is picked), drag it inside the 2:1 frame, zoom with
+- **Show a picture.** Choose a photo (the crop and duration controls appear
+  once a picture is picked), drag it inside the 2:1 frame, zoom with
   pinch, mouse wheel or the slider, and rotate it clockwise in 90° steps with
   the ↻ button beside the slider. Set anti-aliasing strength from 0% (crisp
-  nearest-neighbor pixels, the default) to 100% (supersampled smoothing); both
-  crop frame and preview update immediately and the selected rendering is sent
+  nearest-neighbor pixels, the default) to 100% (supersampled smoothing); the
+  crop frame shows the result immediately and the selected rendering is sent
   to the wall. The visible difference depends on the image, zoom and browser
   resampling. Transparent pixels are shown and sent over black. This control is
   available for uploads, not finished gallery pictures. All
