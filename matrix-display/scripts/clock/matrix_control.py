@@ -21,6 +21,7 @@ class MatrixControl:
         self.state_path = Path(state_path)
         self.lock = threading.Lock()
         self.messages = queue.Queue(maxsize=queue_size)
+        self.revision = 0
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -49,13 +50,17 @@ class MatrixControl:
                 if os.path.exists(name):
                     os.unlink(name)
             self.enabled = enabled
+            self.revision += 1
 
-    def enqueue(self, text):
+    def enqueue(self, text, **options):
         if (not isinstance(text, str) or not text.strip() or len(text) > 200
                 or not text.isprintable()):
             raise ValueError("text must be 1 to 200 printable characters")
+        if (set(options) - {"loop", "invert"}
+                or any(type(value) is not bool for value in options.values())):
+            raise ValueError("invalid message options")
         try:
-            self.messages.put_nowait(text)
+            self.messages.put_nowait(dict(text=text, **options) if options else text)
             return True
         except queue.Full:
             return False
@@ -65,6 +70,14 @@ class MatrixControl:
             return self.messages.get_nowait()
         except queue.Empty:
             return None
+
+    def mode_revision(self):
+        with self.lock:
+            return self.revision
+
+    def loop_interrupted(self, revision):
+        with self.lock:
+            return self.revision != revision or not self.messages.empty()
 
 
 def _read_config(path):
@@ -194,8 +207,9 @@ class _Handler(BaseHTTPRequestHandler):
             if self.path == "/mode" and set(body) == {"enabled"}:
                 self.server.control.set_enabled(body["enabled"])
                 self._reply(200, {"enabled": self.server.control.get_enabled()})
-            elif self.path == "/message" and set(body) == {"text"}:
-                if self.server.control.enqueue(body["text"]):
+            elif self.path == "/message" and "text" in body:
+                options = {key: value for key, value in body.items() if key != "text"}
+                if self.server.control.enqueue(body["text"], **options):
                     self._reply(202, {"queued": True})
                 else:
                     self._reply(429, {"error": "message queue full"})

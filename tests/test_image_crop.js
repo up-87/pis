@@ -43,13 +43,28 @@ console.log('Image crop geometry: OK');
 function fakeElement() {
   const listeners = {};
   const draws = [];
+  const smoothings = [];
+  const qualities = [];
+  const puts = [];
+  const context = {
+    imageSmoothingEnabled: true, imageSmoothingQuality: 'low',
+    clearRect() {}, translate() {}, rotate() {},
+    drawImage(...args) { draws.push(args); smoothings.push(this.imageSmoothingEnabled); qualities.push(this.imageSmoothingQuality); },
+    createImageData(w, h) { return {data: new Uint8ClampedArray(w * h * 4)}; },
+    getImageData() {
+      const rgba = this.imageSmoothingEnabled ? [100, 120, 140, 255] : [20, 40, 60, 255];
+      const data = new Uint8ClampedArray(128 * 64 * 4);
+      for (let i = 0; i < data.length; i += 4) data.set(rgba, i);
+      return {data};
+    },
+    putImageData(image) { puts.push(image); }
+  };
   return {
-    style: {}, listeners, draws, width: 0, height: 0, clientWidth: 256,
+    style: {}, listeners, draws, smoothings, qualities, puts, width: 0, height: 0, clientWidth: 256,
     addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
     removeEventListener() {}, setAttribute() {}, remove() {}, setPointerCapture() {}, append() {},
     getBoundingClientRect: () => ({left: 0, top: 0, width: 256, height: 128}),
-    getContext: () => ({clearRect() {}, translate() {}, rotate() {},
-                        drawImage(...args) { draws.push(args); }})
+    getContext: () => context
   };
 }
 const created = [];
@@ -70,6 +85,15 @@ const dispatch = (target, type, event) => (target.listeners[type] || []).forEach
   await instance.load({});
   const sy = () => { const out = instance.toCanvas(); return out.draws[0][2]; };
   assert.strictEqual(sy(), 100);
+  const defaultCanvas = instance.toCanvas();
+  assert.strictEqual(defaultCanvas.smoothings[0], true, 'default rendering keeps high-quality smoothing');
+  assert.strictEqual(defaultCanvas.qualities[0], 'high');
+  const crispCanvas = instance.toCanvas(0);
+  assert.strictEqual(crispCanvas.smoothings[0], false, 'zero strength uses nearest-neighbor rendering');
+  const smoothCanvas = instance.toCanvas(100);
+  assert.strictEqual(smoothCanvas.smoothings[0], true, 'full strength uses smoothed rendering');
+  const blendedCanvas = instance.toCanvas(50);
+  assert.deepStrictEqual([...blendedCanvas.puts[0].data.subarray(0, 4)], [60, 80, 100, 255]);
   // Capture lost without pointerup (e.g. the frame was hidden mid-drag).
   dispatch(frame, 'pointerdown', {pointerId: 1, clientX: 100, clientY: 50});
   dispatch(frame, 'lostpointercapture', {pointerId: 1});

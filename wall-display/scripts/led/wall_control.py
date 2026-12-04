@@ -133,6 +133,7 @@ class WallControl:
         self.lock = threading.Lock()
         self.gallery_lock = threading.Lock()  # disk IO stays off the display loop's lock
         self.messages = queue.Queue(maxsize=queue_size)
+        self.revision = 0
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -170,6 +171,7 @@ class WallControl:
         with self.lock:
             self._write_state(enabled, self.brightness)
             self.enabled = enabled
+            self.revision += 1
             self.picture = None
             self.picture_deadline = None
             self._end_video()
@@ -469,12 +471,18 @@ class WallControl:
         with self.lock:
             return self.last_video_error
 
-    def enqueue(self, text):
+    def enqueue(self, text, **options):
         if (not isinstance(text, str) or not text.strip() or len(text) > 200
                 or not text.isprintable()):
             raise ValueError("text must be 1 to 200 printable characters")
+        if (set(options) - {"loop", "size", "text_color", "bar_color"}
+                or ("loop" in options and type(options["loop"]) is not bool)
+                or ("size" in options and (type(options["size"]) is not int or not 15 <= options["size"] <= 48))
+                or any(not isinstance(options[key], str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", options[key])
+                       for key in ("text_color", "bar_color") if key in options)):
+            raise ValueError("invalid message options")
         try:
-            self.messages.put_nowait(text)
+            self.messages.put_nowait(dict(text=text, **options) if options else text)
             return True
         except queue.Full:
             return False
@@ -487,6 +495,14 @@ class WallControl:
             return self.messages.get_nowait()
         except queue.Empty:
             return None
+
+    def mode_revision(self):
+        with self.lock:
+            return self.revision
+
+    def loop_interrupted(self, revision):
+        with self.lock:
+            return self.revision != revision or not self.messages.empty()
 
 
 def _read_config(path):
@@ -687,7 +703,9 @@ class _Handler(BaseHTTPRequestHandler):
                 raise ValueError("invalid body")
             if action == "mode" and (set(body) != {"enabled"} or type(body["enabled"]) is not bool):
                 raise ValueError("invalid mode")
-            if action == "message" and set(body) != {"text"}:
+            if action == "message" and ("text" not in body or set(body) -
+                    ({"text", "loop", "invert"} if target == "matrix" else
+                     {"text", "loop", "size", "text_color", "bar_color"})):
                 raise ValueError("invalid message")
             if target == "matrix":
                 self._forward("POST", action, body)
@@ -695,7 +713,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self.server.control.set_enabled(body["enabled"])
                 self._reply(200, {"enabled": self.server.control.get_enabled()})
             elif action == "message":
-                if self.server.control.enqueue(body["text"]):
+                options = {key: value for key, value in body.items() if key != "text"}
+                if self.server.control.enqueue(body["text"], **options):
                     self._reply(202, {"queued": True})
                 else:
                     self._reply(429, {"error": "message queue full"})

@@ -454,6 +454,24 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         status, _, _ = self.request(server, "POST", "/api/wall/message", {"text": "x" * 5000})
         self.assertEqual(status, 413)
 
+    def test_styled_messages_and_loop_interruption(self):
+        server = self.start_wall()
+        for options in ({"loop": 1}, {"size": True}, {"size": 49},
+                        {"text_color": "red"}, {"bar_color": "#12345g"}, {"invert": True}):
+            self.assertEqual(self.request(server, "POST", "/api/wall/message",
+                                          {"text": "hi", **options})[0], 400)
+        body = {"text": "hi", "loop": True, "size": 30,
+                "text_color": "#abcdef", "bar_color": "#123456"}
+        self.assertEqual(self.request(server, "POST", "/api/wall/message", body)[0], 202)
+        self.assertEqual(self.control.next_message(), body)
+        revision = self.control.mode_revision()
+        self.assertFalse(self.control.loop_interrupted(revision))
+        self.control.set_enabled(True)
+        self.assertTrue(self.control.loop_interrupted(revision))
+        revision = self.control.mode_revision()
+        self.control.enqueue("next")
+        self.assertTrue(self.control.loop_interrupted(revision))
+
     def test_matrix_requests_are_forwarded_and_errors_are_reported(self):
         matrix_control, matrix = self.start_matrix()
         server = self.start_wall(matrix_port=matrix.server_address[1])
@@ -466,6 +484,10 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         status, _, _ = self.request(server, "POST", "/api/matrix/message", {"text": "Hello"})
         self.assertEqual(status, 202)
         self.assertEqual(matrix_control.next_message(), "Hello")
+        options = {"text": "Loop", "loop": True, "invert": True}
+        status, _, _ = self.request(server, "POST", "/api/matrix/message", options)
+        self.assertEqual(status, 202)
+        self.assertEqual(matrix_control.next_message(), options)
         for _ in range(8):
             matrix_control.enqueue("full")
         status, _, _ = self.request(server, "POST", "/api/matrix/message", {"text": "extra"})
@@ -554,14 +576,16 @@ class WallControlTests(TLSFixture, unittest.TestCase):
             stubs[module_name] = module
 
         class Decorator:
-            def __init__(self, text, image, literal=False):
+            def __init__(self, text, image, literal=False, **options):
                 rig.submitted.append((text, literal))
+                self.options = options
+                self.loop = options.get("loop", False)
                 self.remaining = 2
 
             def decorate(self, image):
                 image.message = True
                 self.remaining -= 1
-                return self if self.remaining else None
+                return self if self.loop or self.remaining else None
 
         decorator = types.ModuleType("decoratorText")
         decorator.DecoratorText = Decorator
@@ -605,6 +629,19 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         rig.run_frames()
         self.assertGreater(len(rig.background_calls), 0)
         self.assertEqual(rig.submitted[-1], ("[date]", True))
+
+    def test_wall_loop_is_replaced_by_next_message_and_mode(self):
+        rig = self._load_up87()
+        self.control.enqueue("loop", loop=True, size=30, text_color="#010203", bar_color="#040506")
+        def action(frame):
+            if frame == 3:
+                self.control.enqueue("next")
+        rig.run_frames(count=7, on_frame=action)
+        self.assertEqual(rig.submitted, [("loop", True), ("next", True)])
+        rig.submitted.clear()
+        self.control.enqueue("loop", loop=True)
+        rig.run_frames(count=5, on_frame=lambda frame: self.control.set_enabled(True) if frame == 2 else None)
+        self.assertFalse(getattr(rig.frames[-1], "message", False))
 
     def test_wall_shows_picture_with_text_over_it_when_off(self):
         rig = self._load_up87()

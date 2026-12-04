@@ -15,6 +15,7 @@ const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 
 const PICTURE_BYTES = 128 * 64 * 3;
 const drawn = [];
+const previewDraws = [];
 const ctx = {
   getImageData: () => {
     const data = new Uint8ClampedArray(128 * 64 * 4);
@@ -23,7 +24,7 @@ const ctx = {
   },
   createImageData: (w, h) => ({data: new Uint8ClampedArray(w * h * 4)}),
   putImageData: image => drawn.push(image),
-  drawImage: () => {},
+  drawImage: (...args) => previewDraws.push(args),
   clearRect: () => {}
 };
 
@@ -56,12 +57,12 @@ const flush = async () => { for (let i = 0; i < 10; i++) await new Promise(resol
 const crops = [];
 const ImageCrop = {
   create(container, options) {
-    const crop = {container, options, loaded: null, rotations: 0,
+    const crop = {container, options, loaded: null, rotations: 0, strengths: [],
       load: async file => { crop.loaded = file; options.onChange(); },
       rotate() { crop.rotations++; options.onChange(); },
       hasImage: () => crop.loaded !== null,
       clear() { crop.loaded = null; },
-      toCanvas: () => makeElement('canvas')};
+      toCanvas: strength => { crop.strengths.push(strength); return makeElement('canvas'); }};
     crops.push(crop);
     return crop;
   }
@@ -129,6 +130,7 @@ const context = {
   }
 };
 el('seconds').value = '30';
+el('antialias-strength').value = '100';
 vm.runInNewContext(script, context);
 const last = () => requests[requests.length - 1];
 const lastTo = url => requests.filter(r => r.url === url).pop();
@@ -158,9 +160,15 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(el('tab-wall')['aria-selected'], 'false');
   assert.strictEqual(el('picture-section').hidden, true);
   assert.strictEqual(el('brightness-section').hidden, true);
+  assert.strictEqual(el('wall-text-options').hidden, true);
+  assert.strictEqual(el('matrix-text-options').hidden, false);
+  assert.strictEqual(el('text-size').disabled, true);
   fire(el('tab-wall'), 'click');
   assert.strictEqual(el('picture-section').hidden, false);
   assert.strictEqual(el('brightness-section').hidden, false);
+  assert.strictEqual(el('wall-text-options').hidden, false);
+  assert.strictEqual(el('matrix-text-options').hidden, true);
+  assert.strictEqual(el('text-size').disabled, false);
 
   // Existing mode and message controls go to the selected display.
   fire(el('tab-matrix'), 'click');
@@ -175,9 +183,21 @@ const body = request => JSON.parse(request.options.body);
   await flush();
   assert.ok(prevented);
   assert.strictEqual(last().url, '/api/matrix/message');
-  assert.deepStrictEqual(body(last()), {text: 'Hello <world>'});
+  assert.deepStrictEqual(body(last()), {text: 'Hello <world>', loop: false, invert: false});
   assert.strictEqual(el('result').textContent, 'Message queued.');
+  el('message-loop').checked = true;
+  el('text-invert').checked = true;
+  fire(el('message-form'), 'submit');
+  await flush();
+  assert.deepStrictEqual(body(last()), {text: 'Hello <world>', loop: true, invert: true});
   fire(el('tab-wall'), 'click');
+  el('message-loop').checked = true;
+  el('text-size').value = '30';
+  el('text-color').value = '#123456';
+  el('bar-color').value = '#abcdef';
+  fire(el('message-form'), 'submit');
+  await flush();
+  assert.deepStrictEqual(body(last()), {text: 'Hello <world>', loop: true, size: 30, text_color: '#123456', bar_color: '#abcdef'});
   override = {ok: false, status: 500, data: {error: '<script>failed</script>'}};
   await el('status').onclick();
   assert.strictEqual(el('result').textContent, 'Error: <script>failed</script>');
@@ -220,11 +240,23 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(el('picture-controls').hidden, false);
   assert.strictEqual(el('picture-file').value, '', 'choosing the same file again must fire change');
   assert.strictEqual(el('show-picture').disabled, false);
+  assert.strictEqual(crops[0].strengths[crops[0].strengths.length - 1], 100);
+  assert.ok(/id="antialias-strength"[^>]*type="range"/.test(html));
+  assert.ok(/id="antialias-strength"[^>]*value="100"/.test(html));
+  const previewBeforeAntialias = previewDraws.length;
+  const requestsBeforeAntialias = requests.length;
+  el('antialias-strength').value = '40';
+  fire(el('antialias-strength'), 'input');
+  assert.strictEqual(el('antialias-value').textContent, '40%');
+  assert.strictEqual(crops[0].strengths[crops[0].strengths.length - 1], 40);
+  assert.ok(previewDraws.length > previewBeforeAntialias, 'changing strength redraws the upload preview');
+  assert.strictEqual(requests.length, requestsBeforeAntialias, 'preview adjustment does not send a request');
   el('seconds').value = '45';
   el('save').checked = true;
   await fire(el('show-picture'), 'click');
   assert.strictEqual(last().url, '/api/wall/picture');
   const sent = body(last());
+  assert.strictEqual(crops[0].strengths[crops[0].strengths.length - 1], 40, 'the selected strength is used when sending');
   assert.deepStrictEqual(Object.keys(sent).sort(), ['pixels', 'save', 'seconds']);
   assert.strictEqual(sent.seconds, 45);
   assert.strictEqual(sent.save, true);
@@ -272,6 +304,7 @@ const body = request => JSON.parse(request.options.body);
   const tile = grid.children[0];
   fire(tile, 'click');
   assert.strictEqual(el('save-row').hidden, true);
+  assert.strictEqual(el('crop-area').hidden, true, 'gallery pictures hide upload-only crop controls');
   assert.strictEqual(el('show-picture').disabled, false);
   el('seconds').value = '10';
   await fire(el('show-picture'), 'click');

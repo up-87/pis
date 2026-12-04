@@ -91,18 +91,33 @@ class PacMan(threading.Thread):
         t = 0
         message = None
         x = 0
+        looping = False
+        inverted = False
+        revision = 0
 
         while self.__Run:
+            if message is not None and looping and self.control.loop_interrupted(revision):
+                message = None
             if self.control is not None and message is None:
+                revision = self.control.mode_revision()
                 message = self.control.next_message()
                 x = self.device.width
+                looping = isinstance(message, dict) and message.get('loop', False)
+                inverted = isinstance(message, dict) and message.get('invert', False)
+                if isinstance(message, dict):
+                    message = message['text']
             if message is not None:
                 with canvas(self.device) as draw:
-                    draw.text((x, -1), message, fill='white', font=self.messageFont)
+                    if inverted:
+                        draw.rectangle((0, 0, self.device.width - 1, 7), fill='white')
+                    draw.text((x, -1), message, fill='black' if inverted else 'white', font=self.messageFont)
                     width = draw.textlength(message, font=self.messageFont)
                 x -= 1
                 if x < -width:
-                    message = None
+                    if looping:
+                        x = self.device.width
+                    else:
+                        message = None
             elif self.control is not None and not self.control.get_enabled():
                 with canvas(self.device):
                     pass

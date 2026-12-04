@@ -9,8 +9,8 @@ its own Raspberry Pi:
 | Matrix | `pi@matrix-display` | MAX7219 LED matrix via `luma.led_matrix` | Pac-Man animation | `display-matrix.service` |
 
 The wall Pi also hosts a small HTTPS page from which a phone or PC on the home
-network can switch either display's normal mode off/on or queue a one-time
-scrolling message.
+network can switch either display's normal mode off/on or queue a scrolling
+message.
 
 Deployment runs from a Windows PC over SSH using explicit per-file allowlists;
 no Git checkout or hosting service is needed on the Pis.
@@ -223,20 +223,38 @@ known-good helper backup on each Pi.
 ## Home-network display control
 
 The wall Pi hosts one page for both displays. Turn a display's normal mode
-off or on, or queue a one-time message. Off stays off across restarts; a
-message still scrolls once, then the display is blank again. When normal mode
+off or on, or queue a message. Messages scroll once by default; select Loop to
+repeat until another accepted message or either mode button interrupts it.
+Queued messages retain their order. Off stays off across restarts; after a
+one-time message the display is blank again. When normal mode
 is on, wall text overlays the animation and matrix text temporarily replaces
 Pac-Man. The page reports that a message was **queued**, not that it has
 already finished showing; queues hold at most eight waiting messages, and are
 lost on restart. Messages are limited to 200 printable characters; rendering
 depends on the fonts available on the displays.
 
+Wall messages can use sizes 15–48 and separate text and bar colors; the bar
+grows with the text and stays visible between loop passes. Matrix messages can
+invert the display, showing dark text on a lit background.
+
+The JSON message APIs accept `text` (1–200 printable characters) and optional
+boolean `loop`; wall messages also accept integer `size` (15–48) and
+`text_color` / `bar_color` (`#RRGGBB`), while matrix messages accept boolean
+`invert`. Defaults are one pass, wall size 15 with black text on a white bar,
+and non-inverted matrix text. Unknown fields and invalid values are rejected;
+existing requests containing only `text` remain supported. The body limit is
+4 KiB and each queue holds eight waiting messages. Deploy the matrix before
+the wall when updating this protocol, with separate approval for each target.
+
 For the wall only, the page can also:
 
 - **Show a picture.** Choose a photo (the crop, preview and duration controls
   appear once a picture is picked), drag it inside the 2:1 frame, zoom with
   pinch, mouse wheel or the slider, and rotate it clockwise in 90° steps with
-  the ↻ button beside the slider. All
+  the ↻ button beside the slider. Set anti-aliasing strength from 0% (crisp
+  nearest-neighbor pixels) to 100% (smooth, the default); the preview updates
+  immediately and the selected rendering is sent to the wall. This control is
+  available for uploads, not finished gallery pictures. All
   cropping and scaling happens in the browser (`image-crop.js`, a standalone
   reusable script); the wall receives exactly 128×64 RGB pixels. The picture
   shows for 1–86400 seconds or until the next control, replacing the normal

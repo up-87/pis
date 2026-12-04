@@ -282,15 +282,42 @@
         quarterTurns = (quarterTurns + 1) % 4;
         rebuildSource();
       },
-      toCanvas() {
+      toCanvas(antiAliasStrength) {
         const out = doc.createElement('canvas');
         out.width = outW;
         out.height = outH;
         if (source) {
           const ctx = out.getContext('2d');
           const r = sourceRect(view, ...geometryArgs());
-          ctx.imageSmoothingQuality = 'high';
-          ctx.drawImage(source, r.sx, r.sy, r.sw, r.sh, 0, 0, outW, outH);
+          const value = antiAliasStrength === undefined ? 100 : Number(antiAliasStrength);
+          const strength = Number.isFinite(value) ? clamp(value, 0, 100) : 100;
+          function render(canvas, smoothing) {
+            const context = canvas.getContext('2d');
+            context.imageSmoothingEnabled = smoothing;
+            if (smoothing) context.imageSmoothingQuality = 'high';
+            context.drawImage(source, r.sx, r.sy, r.sw, r.sh, 0, 0, outW, outH);
+          }
+          if (strength === 0 || strength === 100) {
+            render(out, strength === 100);
+          } else {
+            const nearest = doc.createElement('canvas');
+            nearest.width = outW;
+            nearest.height = outH;
+            const smoothed = doc.createElement('canvas');
+            smoothed.width = outW;
+            smoothed.height = outH;
+            render(nearest, false);
+            render(smoothed, true);
+            const nearestContext = nearest.getContext('2d');
+            const smoothedContext = smoothed.getContext('2d');
+            const nearestPixels = nearestContext.getImageData(0, 0, outW, outH).data;
+            const smoothedPixels = smoothedContext.getImageData(0, 0, outW, outH).data;
+            const image = ctx.createImageData(outW, outH);
+            for (let i = 0; i < image.data.length; i++) {
+              image.data[i] = Math.round(nearestPixels[i] + (smoothedPixels[i] - nearestPixels[i]) * strength / 100);
+            }
+            ctx.putImageData(image, 0, 0);
+          }
         }
         return out;
       },

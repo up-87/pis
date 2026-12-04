@@ -189,6 +189,22 @@ class MatrixControlTests(TLSFixture, unittest.TestCase):
         status, _ = self.request(server, "POST", "/message", {"text": "hi"})
         self.assertEqual(status, 429)
 
+    def test_message_options_and_loop_interruption(self):
+        server = self.start_server()
+        for body in ({"text": "hi", "loop": 1}, {"text": "hi", "invert": "yes"},
+                     {"text": "hi", "size": 20}):
+            self.assertEqual(self.request(server, "POST", "/message", body)[0], 400)
+        body = {"text": "hi", "loop": True, "invert": True}
+        self.assertEqual(self.request(server, "POST", "/message", body)[0], 202)
+        self.assertEqual(self.control.next_message(), body)
+        revision = self.control.mode_revision()
+        self.assertFalse(self.control.loop_interrupted(revision))
+        self.control.set_enabled(True)
+        self.assertTrue(self.control.loop_interrupted(revision))
+        revision = self.control.mode_revision()
+        self.control.enqueue("next")
+        self.assertTrue(self.control.loop_interrupted(revision))
+
     def test_partial_request_times_out_without_blocking_next_request(self):
         server = self.start_server()
         with self.tls_socket(server) as conn:
@@ -241,6 +257,10 @@ class MatrixControlTests(TLSFixture, unittest.TestCase):
         class Draw:
             def text(self, position, text, *args, **kwargs):
                 frames[-1].append(text)
+                frames[-1].append(kwargs.get("fill"))
+
+            def rectangle(self, coords, **kwargs):
+                frames[-1].append(kwargs.get("fill"))
 
             def textlength(self, text, font=None):
                 return len(text) * 2
@@ -298,6 +318,30 @@ class MatrixControlTests(TLSFixture, unittest.TestCase):
                 pac.run()
         self.assertGreater(sum("Hi" in frame for frame in frames), 0)
         self.assertGreater(scene.call_count, 0)
+        frames.clear()
+        calls.clear()
+        self.control.enqueue("Loop", loop=True, invert=True)
+        pac = pac_module.PacMan(control=self.control)
+        with patch.object(pac, "_PacMan__DrawScene") as scene:
+            with patch.object(pac_module.time, "sleep", side_effect=finish_after_frames):
+                pac.run()
+        self.assertEqual(len([frame for frame in frames if "Loop" in frame]), 30)
+        self.assertEqual(frames[0], ["white", "Loop", "black"])
+        frames.clear()
+        self.control.enqueue("Loop", loop=True)
+        self.control.set_enabled(False)
+        pac = pac_module.PacMan(control=self.control)
+        calls.clear()
+        def stop_loop(seconds):
+            calls.append(seconds)
+            if len(calls) == 3:
+                self.control.set_enabled(False)
+            if len(calls) == 6:
+                pac.close()
+        with patch.object(pac_module.time, "sleep", side_effect=stop_loop):
+            pac.run()
+        self.assertIn("Loop", frames[2])
+        self.assertEqual(frames[-1], [])
 
 
 if __name__ == "__main__":

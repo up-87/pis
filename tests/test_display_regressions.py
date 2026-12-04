@@ -162,6 +162,20 @@ class DisplayRegressionTests(unittest.TestCase):
         decorator = self.decorator_text.DecoratorText("[date]", FakeImage(), literal=True)
         self.assertEqual(decorator.text, "[date]")
 
+    def test_looping_decorator_repeats_without_removing_bar(self):
+        draw = FakeDraw()
+        rectangles = []
+        draw.rectangle = lambda coords, **kwargs: rectangles.append((coords, kwargs))
+        with patch.object(self.decorator_text.ImageDraw, "Draw", return_value=draw):
+            decorator = self.decorator_text.DecoratorText(
+                "hello", FakeImage(), literal=True, loop=True, size=30,
+                colorBg=(1, 2, 3), colorFg=(4, 5, 6))
+            for _ in range(500):
+                self.assertIs(decorator.decorate(FakeImage()), decorator)
+        self.assertTrue(all(item[1]["fill"] == (1, 2, 3) for item in rectangles))
+        self.assertGreater(len(draw.texts), 128)
+        self.assertLess(rectangles[25][0][0][1], 46)
+
     def test_wall_driver_privilege_drop_is_enabled_by_default_and_configurable(self):
         options = types.SimpleNamespace()
         with patch.object(self.ledbase, "RGBMatrixOptions", return_value=options):

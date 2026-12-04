@@ -22,6 +22,9 @@
     .brightness-row { flex-wrap: nowrap; }
     .brightness-row input[type=range] { flex: 1; min-width: 0; }
     .brightness-row input[type=number] { width: 4.5rem; flex: none; }
+    .antialias-row { display: flex; align-items: center; gap: .5rem; }
+    .antialias-row input[type=range] { flex: 1; min-width: 0; }
+    .antialias-row output { min-width: 3rem; text-align: right; }
     .file-button { display: inline-block; margin-top: .3rem; padding: .6rem; border: 1px solid #888; border-radius: 3px; cursor: pointer; }
     .file-button input { display: none; }
     #crop { margin-top: .6rem; }
@@ -44,8 +47,15 @@
   </div>
   <p><button id="status" type="button">Check mode</button><button id="on" type="button">Turn on</button><button id="off" type="button">Turn off</button></p>
   <form id="message-form">
-    <label for="message">One-time message</label>
+    <label for="message">Message</label>
     <input id="message" maxlength="200" required>
+    <label><input id="message-loop" type="checkbox"> Loop message</label>
+    <div id="wall-text-options">
+      <label for="text-size">Text size</label><input id="text-size" type="number" min="15" max="48" value="15" required>
+      <label for="text-color">Text color</label><input id="text-color" type="color" value="#000000">
+      <label for="bar-color">Bar color</label><input id="bar-color" type="color" value="#ffffff">
+    </div>
+    <div id="matrix-text-options" hidden><label><input id="text-invert" type="checkbox"> Invert text</label></div>
     <button type="submit">Send message</button>
   </form>
   <section id="brightness-section">
@@ -63,7 +73,14 @@
     </div>
     <div id="gallery" hidden><div id="gallery-grid"></div></div>
     <div id="picture-controls" hidden>
-      <div id="crop-area"><div id="crop"></div></div>
+      <div id="crop-area">
+        <div id="crop"></div>
+        <label for="antialias-strength">Anti-aliasing strength</label>
+        <div class="antialias-row">
+          <input id="antialias-strength" type="range" min="0" max="100" step="1" value="100">
+          <output id="antialias-value" for="antialias-strength">100%</output>
+        </div>
+      </div>
       <canvas id="preview" width="128" height="64" aria-label="Preview at wall size"></canvas>
       <label for="seconds">Show for (seconds)</label>
       <input id="seconds" type="number" min="1" max="86400" step="1" value="30">
@@ -132,7 +149,13 @@
     $('off').onclick = () => control('mode', {enabled: false});
     $('message-form').onsubmit = event => {
       event.preventDefault();
-      control('message', {text: $('message').value});
+      const body = {text: $('message').value, loop: $('message-loop').checked};
+      if (display === 'wall') {
+        body.size = Number($('text-size').value);
+        body.text_color = $('text-color').value;
+        body.bar_color = $('bar-color').value;
+      } else body.invert = $('text-invert').checked;
+      control('message', body);
     };
     let display = 'wall';
     function selectDisplay(next) {
@@ -141,6 +164,9 @@
       $('picture-section').hidden = next !== 'wall';
       $('video-section').hidden = next !== 'wall';
       $('brightness-section').hidden = next !== 'wall';
+      $('wall-text-options').hidden = next !== 'wall';
+      $('matrix-text-options').hidden = next !== 'matrix';
+      $('text-size').disabled = next !== 'wall';
     }
     $('tab-wall').onclick = () => selectDisplay('wall');
     $('tab-matrix').onclick = () => selectDisplay('matrix');
@@ -180,6 +206,9 @@
     function uploadOrNothing() {
       return crop.hasImage() ? {kind: 'upload'} : null;
     }
+    function uploadCanvas() {
+      return crop.toCanvas(Number($('antialias-strength').value));
+    }
     function setPicked(next) {
       if (picked && picked.tile) picked.tile.classList.remove('selected');
       if (next && next.tile && clip && clip.tile) setClip(uploadedClip);
@@ -190,11 +219,11 @@
       $('save-row').hidden = gallery;
       $('picture-controls').hidden = picked === null;
       $('show-picture').disabled = picked === null;
-      drawPreview(picked === null ? null : gallery ? picked.canvas : crop.toCanvas());
+      drawPreview(picked === null ? null : gallery ? picked.canvas : uploadCanvas());
     }
     const crop = ImageCrop.create($('crop'), {
       width: WIDTH, height: HEIGHT,
-      onChange: () => { if (picked && picked.kind === 'upload') drawPreview(crop.toCanvas()); }
+      onChange: () => { if (picked && picked.kind === 'upload') drawPreview(uploadCanvas()); }
     });
     setPicked(null);
     $('gallery').hidden = true;
@@ -207,6 +236,10 @@
         await crop.load(file);
         setPicked({kind: 'upload'});
       } catch (error) { result.textContent = 'Error: could not read that picture.'; }
+    };
+    $('antialias-strength').oninput = () => {
+      $('antialias-value').textContent = $('antialias-strength').value + '%';
+      if (picked && picked.kind === 'upload') drawPreview(uploadCanvas());
     };
     $('keep').onchange = () => { $('seconds').disabled = $('keep').checked; };
 
@@ -252,7 +285,7 @@
         return send('/api/wall/picture', {gallery: picked.id, seconds}, () => shown);
       }
       const save = $('save').checked;
-      return send('/api/wall/picture', {pixels: toBase64(crop.toCanvas()), seconds, save}, data => {
+      return send('/api/wall/picture', {pixels: toBase64(uploadCanvas()), seconds, save}, data => {
         if (data.saved && !$('gallery').hidden) loadGallery();
         return shown + (data.saved ? ' Saved to gallery.' : '');
       });
