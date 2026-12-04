@@ -235,10 +235,11 @@ depends on the fonts available on the displays.
 
 Wall messages can use sizes 15–48 and separate text and bar colors; the bar
 grows with the text and stays visible between loop passes. Uncheck **Show text
-bar** to draw the text without a background bar. Matrix messages can invert
-the display, showing dark text on a lit background. **Stop text** stops the
-current message and clears waiting messages on the selected display, without
-changing its normal mode or stopping a wall picture or video.
+bar** to draw the text without a background bar. The Matrix JSON API can invert
+the display, showing dark text on a lit background; the browser control page
+does not expose this option. **Stop text** stops the current message and clears
+waiting messages on the selected display, without changing its normal mode or
+stopping a wall picture or video.
 
 The JSON message APIs accept `text` (1–200 printable characters) and optional
 boolean `loop`; wall messages also accept integer `size` (15–48) and

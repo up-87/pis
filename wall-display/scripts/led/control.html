@@ -68,7 +68,6 @@
         <label for="bar-color">Bar color</label><input id="bar-color" type="color" value="#ffffff">
         <label><input id="bar-visible" type="checkbox" checked> Show text bar</label>
       </div>
-      <div id="matrix-text-options" hidden><label><input id="text-invert" type="checkbox"> Invert text</label></div>
       <button type="submit">Send message</button>
       <button id="stop-text" type="button">Stop text</button>
     </form>
@@ -175,7 +174,7 @@
         body.text_color = $('text-color').value;
         body.bar_color = $('bar-color').value;
         body.bar_visible = $('bar-visible').checked;
-      } else body.invert = $('text-invert').checked;
+      }
       control('message', body);
     };
     $('stop-text').onclick = () => send('/api/' + display + '/message/stop', {}, () => 'Text stopped.');
@@ -195,7 +194,6 @@
       for (const name of ['wall', 'matrix']) $('tab-' + name).setAttribute('aria-selected', String(name === next));
       $('brightness-section').hidden = next !== 'wall';
       $('wall-text-options').hidden = next !== 'wall';
-      $('matrix-text-options').hidden = next !== 'matrix';
       $('text-size').disabled = next !== 'wall';
       $('content-tab-picture').hidden = next !== 'wall';
       $('content-tab-video').hidden = next !== 'wall';
