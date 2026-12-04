@@ -243,6 +243,15 @@ class _Handler(BaseHTTPRequestHandler):
                     self._reply(500, {"error": "unable to restart display"})
                 else:
                     self._reply(202, {"rebooting": True})
+            elif self.path == "/shutdown" and not body:
+                try:
+                    subprocess.run(["/usr/bin/systemctl", "poweroff", "--no-block"], check=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    self._reply(500, {"error": "unable to shut down display"})
+                else:
+                    self._reply(202, {"shuttingDown": True})
             else:
                 raise ValueError("invalid request")
         except (ValueError, UnicodeError):

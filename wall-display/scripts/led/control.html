@@ -51,7 +51,7 @@
   </div>
   <div class="mode-controls">
     <button id="status" type="button">Check mode</button><button id="on" type="button">Turn on</button><button id="off" type="button">Turn off</button>
-    <button id="reset" type="button">Reset</button>
+    <button id="reset" type="button">Reset</button><button id="shutdown" type="button">Shut down</button>
   </div>
   <p id="result" role="status" aria-live="polite"></p>
   <section id="brightness-section">
@@ -168,6 +168,13 @@
       if (!confirm('Reset will restart the entire ' + target + ' Raspberry Pi. Continue?')) return;
       return send('/api/' + display + '/reset', {}, () =>
         'Restart requested; this page may disconnect while the Raspberry Pi restarts.');
+    };
+    $('shutdown').onclick = () => {
+      const target = display === 'wall' ? 'wall' : 'matrix';
+      if (!confirm('This will shut down the entire ' + target + ' Raspberry Pi. It stays off until ' +
+                   'its power is unplugged and reconnected. Continue?')) return;
+      return send('/api/' + display + '/shutdown', {}, () =>
+        'Shutdown requested; wait for the Raspberry Pi activity light to stop before unplugging it.');
     };
     $('message-form').onsubmit = event => {
       event.preventDefault();

@@ -129,6 +129,24 @@ class MatrixControlTests(TLSFixture, unittest.TestCase):
             self.assertEqual(status, 500)
             self.assertEqual(payload, {"error": "unable to restart display"})
 
+    def test_authenticated_shutdown_requests_nonblocking_poweroff(self):
+        server = self.start_server()
+        command = ["/usr/bin/systemctl", "poweroff", "--no-block"]
+        with patch("subprocess.run") as poweroff:
+            status, payload = self.request(server, "POST", "/shutdown", {})
+            self.assertEqual(status, 202)
+            self.assertEqual(payload, {"shuttingDown": True})
+            poweroff.assert_called_once_with(command, check=True, stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            self.assertEqual(self.request(server, "POST", "/shutdown", {},
+                                          {"X-Display-Token": "wrong"})[0], 401)
+            self.assertEqual(self.request(server, "POST", "/shutdown", {"enabled": False})[0], 400)
+            self.assertEqual(poweroff.call_count, 1, "invalid requests must not invoke poweroff")
+            poweroff.side_effect = OSError("command unavailable")
+            status, payload = self.request(server, "POST", "/shutdown", {})
+            self.assertEqual(status, 500)
+            self.assertEqual(payload, {"error": "unable to shut down display"})
+
     def test_failed_persistence_does_not_change_live_mode(self):
         with patch.object(self.module.os, "replace", side_effect=OSError("disk error")):
             with self.assertRaises(OSError):

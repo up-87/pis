@@ -703,7 +703,8 @@ class _Handler(BaseHTTPRequestHandler):
                  "/api/matrix/mode": ("matrix", "mode"), "/api/matrix/message": ("matrix", "message"),
                  "/api/wall/message/stop": ("wall", "message/stop"),
                  "/api/matrix/message/stop": ("matrix", "message/stop"),
-                 "/api/wall/reset": ("wall", "reset"), "/api/matrix/reset": ("matrix", "reset")}
+                 "/api/wall/reset": ("wall", "reset"), "/api/matrix/reset": ("matrix", "reset"),
+                 "/api/wall/shutdown": ("wall", "shutdown"), "/api/matrix/shutdown": ("matrix", "shutdown")}
         if self.path not in paths:
             self._reply(404, {"error": "not found"})
             return
@@ -727,7 +728,7 @@ class _Handler(BaseHTTPRequestHandler):
                     ({"text", "loop", "invert"} if target == "matrix" else
                      {"text", "loop", "size", "text_color", "bar_color", "bar_visible"})):
                 raise ValueError("invalid message")
-            if action in ("message/stop", "reset") and body:
+            if action in ("message/stop", "reset", "shutdown") and body:
                 raise ValueError("invalid request")
             if target == "matrix":
                 self._forward("POST", action, body)
@@ -752,6 +753,15 @@ class _Handler(BaseHTTPRequestHandler):
                     self._reply(500, {"error": "unable to restart display"})
                 else:
                     self._reply(202, {"rebooting": True})
+            elif action == "shutdown":
+                try:
+                    subprocess.run(["/usr/bin/systemctl", "poweroff", "--no-block"], check=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    self._reply(500, {"error": "unable to shut down display"})
+                else:
+                    self._reply(202, {"shuttingDown": True})
             elif action == "brightness":
                 if set(body) != {"brightness"}:
                     raise ValueError("invalid brightness")

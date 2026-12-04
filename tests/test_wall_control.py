@@ -169,6 +169,40 @@ class WallControlTests(TLSFixture, unittest.TestCase):
             self.assertEqual(status, 500)
             self.assertEqual(json.loads(body), {"error": "unable to restart display"})
 
+    def test_shutdown_routes_poweroff_only_to_the_selected_display(self):
+        matrix_control, matrix_server = self.start_matrix()
+        server = self.start_wall(matrix_port=matrix_server.server_address[1])
+        command = ["/usr/bin/systemctl", "poweroff", "--no-block"]
+        with patch("subprocess.run") as poweroff:
+            status, body, _ = self.request(server, "POST", "/api/wall/shutdown", {})
+            self.assertEqual(status, 202)
+            self.assertEqual(json.loads(body), {"shuttingDown": True})
+            poweroff.assert_called_once_with(command, check=True, stdin=self.wall.subprocess.DEVNULL,
+                                             stdout=self.wall.subprocess.DEVNULL,
+                                             stderr=self.wall.subprocess.DEVNULL, timeout=5)
+            self.assertEqual(self.request(server, "POST", "/api/wall/shutdown", {"enabled": False})[0], 400)
+            self.assertEqual(self.request(server, "POST", "/api/wall/shutdown", {},
+                                          {"Origin": "https://evil.example"})[0], 403)
+            self.assertEqual(poweroff.call_count, 1, "invalid requests must not invoke poweroff")
+            poweroff.side_effect = OSError("command unavailable")
+            status, body, _ = self.request(server, "POST", "/api/wall/shutdown", {})
+            self.assertEqual(status, 500)
+            self.assertEqual(json.loads(body), {"error": "unable to shut down display"})
+
+            poweroff.side_effect = None
+            poweroff.reset_mock()
+            status, body, _ = self.request(server, "POST", "/api/matrix/shutdown", {})
+            self.assertEqual(status, 202)
+            self.assertEqual(json.loads(body), {"shuttingDown": True})
+            poweroff.assert_called_once_with(command, check=True, stdin=self.wall.subprocess.DEVNULL,
+                                             stdout=self.wall.subprocess.DEVNULL,
+                                             stderr=self.wall.subprocess.DEVNULL, timeout=5)
+            self.assertTrue(matrix_control.get_enabled())
+            poweroff.side_effect = OSError("command unavailable")
+            status, body, _ = self.request(server, "POST", "/api/matrix/shutdown", {})
+            self.assertEqual(status, 500)
+            self.assertEqual(json.loads(body), {"error": "unable to shut down display"})
+
     def test_wall_api_rejects_cross_origin_and_host(self):
         server = self.start_wall()
         for headers, expected in (({"Origin": "https://evil.example"}, 403),

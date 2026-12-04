@@ -268,6 +268,17 @@ a Pi or wall control listener that is itself unreachable; it does not diagnose
 the cause of intermittent Matrix freezes. Anyone with access to the page can
 request a whole-Pi reboot, so keep it restricted to the trusted home network.
 
+The **Shut down** button beside **Reset** also asks for confirmation, then
+powers off the entire selected Raspberry Pi. The wall accepts
+`POST /api/wall/shutdown` and forwards `POST /api/matrix/shutdown` to the
+Matrix's `POST /shutdown` over its authenticated TLS channel; each accepts `{}`
+and requests `systemctl poweroff --no-block`. A 202 response means the
+shutdown was requested. The Pi then stays off until its power is unplugged and
+reconnected, and nothing on the page can turn it back on; shutting down the wall
+also takes the control page offline for both displays. Wait for the activity
+LED to stop before unplugging. The same host/origin, peer and token checks apply
+as for Reset, so anyone with access to the page can power off either Pi.
+
 For the wall only, the page can also:
 
 - **Show a picture.** Choose a photo (the crop and duration controls appear
@@ -483,6 +494,7 @@ base64 of exactly 24576 bytes (128×64 RGB, row-major); `seconds` is 1–86400 o
 | --- | --- | --- |
 | `GET /api/wall/status` | — | `{"enabled": true, "brightness": 20, "video": null, "videoError": null}`; `video` is `{"state": "starting"\|"playing", "loop": bool, "source": "clip"\|"youtube"}` while one runs |
 | `POST /api/wall/reset` or `/api/matrix/reset` | `{}` | 202 `{"rebooting": true}`; 500 if the reboot request fails |
+| `POST /api/wall/shutdown` or `/api/matrix/shutdown` | `{}` | 202 `{"shuttingDown": true}`; 500 if the poweroff request fails |
 | `POST /api/wall/brightness` | `{"brightness": 40}` (1–100) | `{"brightness": 40}` |
 | `POST /api/wall/picture` | `{"pixels": <pixels>, "seconds": 30, "save": false}` | `{"picture": true, "seconds": 30, "saved": null}` or the new gallery id; 409 when the gallery is full |
 | `POST /api/wall/picture` | `{"gallery": "<id>", "seconds": null}` | `{"picture": true, "seconds": null}`; 404 for an unknown id |
@@ -564,9 +576,9 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 | Suite | Covers |
 | --- | --- |
 | `test_pi_deploy.py` | Deploy helper: archive validation, backup, rollback, locking, disk checks |
-| `test_wall_control.py` | Wall state, brightness, pictures, gallery, queue, reset, HTTPS server and endpoints, host/origin checks, matrix forwarding, display loop |
+| `test_wall_control.py` | Wall state, brightness, pictures, gallery, queue, reset, shutdown, HTTPS server and endpoints, host/origin checks, matrix forwarding, display loop |
 | `test_wall_video.py` | Clip storage and caps, YouTube link parsing and `yt-dlp` call, video state and message rules, video endpoints, panel hand-over to `video-viewer` |
-| `test_matrix_control.py` | Matrix state, queue, reset, HTTPS server, token and peer checks |
+| `test_matrix_control.py` | Matrix state, queue, reset, shutdown, HTTPS server, token and peer checks |
 | `test_display_regressions.py` | Date/text rendering, privilege drop, worker exit and interrupt handling |
 | `test_youtube_api_key.py` | Environment-based YouTube key handling |
 

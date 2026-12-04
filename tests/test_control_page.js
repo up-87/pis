@@ -13,6 +13,7 @@ assert.ok(!/id="text-invert"/.test(html), 'the page does not expose Matrix text 
 assert.ok(/\.mode-controls #reset\s*\{\s*margin-left:\s*auto;/.test(html),
           'Reset is right aligned beside the mode buttons');
 assert.ok(html.indexOf('id="off"') < html.indexOf('id="reset"'), 'Reset follows Turn off');
+assert.ok(html.indexOf('id="reset"') < html.indexOf('id="shutdown"'), 'Shut down sits next to Reset');
 assert.ok(!html.includes('id="preview"'), 'the crop frame shows the result; no separate preview canvas');
 // `label { display: block }` would otherwise override the hidden attribute.
 assert.ok(/\[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}/.test(html), 'hidden must win over display rules');
@@ -86,6 +87,7 @@ function route(url, options) {
   if (override) return override;
   const method = options.method;
   if (url.endsWith('/reset')) return {ok: true, status: 200, data: {rebooting: true}};
+  if (url.endsWith('/shutdown')) return {ok: true, status: 202, data: {shuttingDown: true}};
   if (url === '/api/wall/status') {
     return {ok: true, status: 200, data: {enabled: true, brightness: 33, video: statusVideo, videoError: statusError}};
   }
@@ -216,6 +218,23 @@ const body = request => JSON.parse(request.options.body);
   await fire(el('reset'), 'click');
   assert.strictEqual(last().url, '/api/matrix/reset');
   assert.ok(confirmations[confirmations.length - 1].includes('entire matrix Raspberry Pi'));
+  fire(el('tab-wall'), 'click');
+
+  const beforeCancelledShutdown = requests.length;
+  confirmResult = false;
+  await fire(el('shutdown'), 'click');
+  assert.strictEqual(requests.length, beforeCancelledShutdown, 'cancel leaves the Raspberry Pi running');
+  assert.ok(confirmations[confirmations.length - 1].includes('shut down the entire wall Raspberry Pi'));
+  assert.ok(confirmations[confirmations.length - 1].includes('power'), 'warns that restarting needs power cycling');
+  confirmResult = true;
+  await fire(el('shutdown'), 'click');
+  assert.strictEqual(last().url, '/api/wall/shutdown');
+  assert.deepStrictEqual(body(last()), {});
+  assert.ok(el('result').textContent.includes('Shutdown requested'));
+  fire(el('tab-matrix'), 'click');
+  await fire(el('shutdown'), 'click');
+  assert.strictEqual(last().url, '/api/matrix/shutdown');
+  assert.ok(confirmations[confirmations.length - 1].includes('shut down the entire matrix Raspberry Pi'));
   fire(el('tab-wall'), 'click');
 
   // Existing mode and message controls go to the selected display.
