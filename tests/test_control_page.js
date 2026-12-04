@@ -7,6 +7,8 @@ const html = fs.readFileSync(path.join(__dirname, '../wall-display/scripts/led/c
 assert.ok(!/type=["']password["']/i.test(html));
 assert.ok(/<script src="\/image-crop\.js"><\/script>/.test(html));
 assert.ok(!/innerHTML/.test(html));
+// `label { display: block }` would otherwise override the hidden attribute.
+assert.ok(/\[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}/.test(html), 'hidden must win over display rules');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 
 const PICTURE_BYTES = 128 * 64 * 3;
