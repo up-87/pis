@@ -25,6 +25,9 @@ class UP87Matrix(ledbase.LedBase):
         self.control = control
         self.textQueue = queue.Queue()
         self.textDecorator = None
+        self.pictureRaw = None
+        self.pictureImg = None
+        self.brightness = None
         self.__run = True
 
     def decorate(self, img):
@@ -38,6 +41,23 @@ class UP87Matrix(ledbase.LedBase):
         if self.textDecorator is not None:
             self.textDecorator = self.textDecorator.decorate(img)
 
+    def applyBrightness(self):
+        if self.control is None:
+            return
+        brightness = self.control.get_brightness()
+        if brightness != self.brightness:
+            self.matrix.brightness = brightness
+            self.brightness = brightness
+
+    def picture(self):
+        raw = self.control.current_picture() if self.control is not None else None
+        if raw is None:
+            return None
+        if raw is not self.pictureRaw:
+            self.pictureImg = Image.frombytes("RGB", (128, 64), raw)
+            self.pictureRaw = raw
+        return self.pictureImg.copy()
+
     def run(self):
         step = 0
         element = 0
@@ -46,8 +66,12 @@ class UP87Matrix(ledbase.LedBase):
         while self.__run:
             canvas.Clear()
 
-            enabled = self.control is None or self.control.get_enabled()
-            if enabled:
+            self.applyBrightness()
+            picture = self.picture()
+            enabled = picture is None and (self.control is None or self.control.get_enabled())
+            if picture is not None:
+                img = picture
+            elif enabled:
                 m = self.me[element]
                 img = m.drawer.draw(step)
                 if img is False:

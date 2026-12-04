@@ -1,8 +1,11 @@
+import base64
 import http.client
 import importlib.util
 import inspect
 import json
+import os
 import runpy
+import stat
 import socket
 import sys
 import tempfile
@@ -20,6 +23,8 @@ from test_display_regressions import FakeImage, _fake_pil
 ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT / "wall-display/scripts/led/wall_control.py"
 TOKEN = "b" * 40
+PICTURE_SIZE = 128 * 64 * 3
+PIX = base64.b64encode(bytes(PICTURE_SIZE)).decode()
 
 
 class WallControlTests(TLSFixture, unittest.TestCase):
@@ -208,6 +213,230 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         done.set()
         thread.join(timeout=1)
 
+    def test_old_state_file_defaults_brightness_to_20(self):
+        path = self.root / "old.json"
+        path.write_text('{"enabled": false}', encoding="utf-8")
+        control = self.wall.WallControl(path)
+        self.assertEqual((control.get_enabled(), control.get_brightness()), (False, 20))
+
+    def test_brightness_validates_and_persists(self):
+        for bad in (0, 101, True, 20.0, "20", None):
+            with self.assertRaises(ValueError):
+                self.control.set_brightness(bad)
+        self.control.set_brightness(55)
+        again = self.wall.WallControl(self.root / "wall-state.json")
+        self.assertEqual(again.get_brightness(), 55)
+        self.assertTrue(again.get_enabled())
+        self.control.set_enabled(False)
+        self.assertEqual(self.wall.WallControl(self.root / "wall-state.json").get_brightness(), 55)
+
+    def test_invalid_brightness_in_state_file_is_rejected(self):
+        path = self.root / "bad.json"
+        for state in ('{"enabled": true, "brightness": 0}', '{"enabled": true, "brightness": true}'):
+            path.write_text(state, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                self.wall.WallControl(path)
+
+    def test_picture_validation(self):
+        good = bytes(self.wall.PICTURE_BYTES)
+        for pixels, seconds in ((good[:-1], 5), (bytearray(good), 5), ("x" * 24576, 5),
+                                (good, 0), (good, 86401), (good, True), (good, 1.5)):
+            with self.assertRaises(ValueError):
+                self.control.show_picture(pixels, seconds)
+        self.assertIsNone(self.control.current_picture())
+
+    def test_picture_expires_on_monotonic_deadline(self):
+        pixels = bytes(self.wall.PICTURE_BYTES)
+        with patch.object(self.wall.time, "monotonic", return_value=100.0):
+            self.control.show_picture(pixels, 30)
+        with patch.object(self.wall.time, "monotonic", return_value=129.9):
+            self.assertIs(self.control.current_picture(), pixels)
+        with patch.object(self.wall.time, "monotonic", return_value=130.0):
+            self.assertIsNone(self.control.current_picture())
+
+    def test_kept_picture_ends_on_mode_change_but_not_message_or_brightness(self):
+        pixels = bytes(self.wall.PICTURE_BYTES)
+        self.control.show_picture(pixels, None)
+        self.control.enqueue("hi")
+        self.control.set_brightness(40)
+        self.assertIs(self.control.current_picture(), pixels)
+        self.control.set_enabled(True)
+        self.assertIsNone(self.control.current_picture())
+
+    def test_unsaved_picture_writes_nothing(self):
+        before = sorted(p.name for p in self.root.rglob("*"))
+        self.control.show_picture(bytes(self.wall.PICTURE_BYTES), None)
+        self.assertEqual(sorted(p.name for p in self.root.rglob("*")), before)
+
+    def test_gallery_save_list_load_delete(self):
+        size = self.wall.PICTURE_BYTES
+        first = self.control.gallery_save(bytes(size))
+        second = self.control.gallery_save(b"\x01" * size)
+        gallery = self.root / "wall-gallery"
+        os.utime(gallery / (first + ".rgb"), (1, 1))
+        self.assertRegex(first, r"^[0-9a-f]{16}$")
+        self.assertEqual(self.control.gallery_list(), [second, first])
+        self.assertEqual(self.control.gallery_load(second), b"\x01" * size)
+        self.assertEqual(stat.S_IMODE(gallery.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((gallery / (first + ".rgb")).stat().st_mode), 0o600)
+        self.control.gallery_delete(first)
+        self.assertEqual(self.control.gallery_list(), [second])
+        with self.assertRaises(KeyError):
+            self.control.gallery_load(first)
+        with self.assertRaises(ValueError):
+            self.control.gallery_save(b"short")
+
+    def test_gallery_rejects_bad_ids_without_touching_files(self):
+        outside = self.root / "secret.rgb"
+        outside.write_bytes(bytes(self.wall.PICTURE_BYTES))
+        for bad in ("../secret", "ABCDEF0123456789", "abc", "", None, 7, "0123456789abcdef/"):
+            with self.assertRaises(KeyError):
+                self.control.gallery_load(bad)
+            with self.assertRaises(KeyError):
+                self.control.gallery_delete(bad)
+        self.assertTrue(outside.exists())
+
+    def test_gallery_disk_work_does_not_block_display_state(self):
+        free = []
+
+        def display_lock_free(*args, **kwargs):
+            acquired = self.control.lock.acquire(blocking=False)
+            if acquired:
+                self.control.lock.release()
+            free.append(acquired)
+
+        with patch.object(self.wall.os, "fsync", side_effect=display_lock_free):
+            picture_id = self.control.gallery_save(bytes(self.wall.PICTURE_BYTES))
+        real_read = Path.read_bytes
+        with patch.object(self.wall.Path, "read_bytes",
+                          lambda path: display_lock_free() or real_read(path)):
+            self.control.gallery_load(picture_id)
+        self.assertEqual(free, [True, True])
+
+    def test_gallery_is_capped(self):
+        for _ in range(self.wall.GALLERY_LIMIT):
+            self.control.gallery_save(bytes(self.wall.PICTURE_BYTES))
+        with self.assertRaises(self.wall.GalleryFull):
+            self.control.gallery_save(bytes(self.wall.PICTURE_BYTES))
+        self.assertEqual(len(self.control.gallery_list()), 50)
+
+    def test_gallery_ignores_stray_and_wrong_size_files(self):
+        good = self.control.gallery_save(bytes(self.wall.PICTURE_BYTES))
+        gallery = self.root / "wall-gallery"
+        (gallery / ".pic-tmp123").write_bytes(b"x")
+        (gallery / "0123456789abcdef.rgb").write_bytes(b"short")
+        (gallery / "notes.txt").write_text("x", encoding="utf-8")
+        self.assertEqual(self.control.gallery_list(), [good])
+        with self.assertRaises(KeyError):
+            self.control.gallery_load("0123456789abcdef")
+
+    def test_picture_endpoint_shows_and_saves(self):
+        server = self.start_wall()
+        status, raw, _ = self.request(server, "POST", "/api/wall/picture",
+                                      {"pixels": PIX, "seconds": 30, "save": False})
+        self.assertEqual((status, json.loads(raw)), (200, {"picture": True, "seconds": 30, "saved": None}))
+        self.assertEqual(self.control.current_picture(), bytes(24576))
+        self.assertEqual(self.control.gallery_list(), [])
+        status, raw, _ = self.request(server, "POST", "/api/wall/picture",
+                                      {"pixels": PIX, "seconds": None, "save": True})
+        self.assertEqual(status, 200)
+        saved = json.loads(raw)["saved"]
+        self.assertEqual(self.control.gallery_list(), [saved])
+        status, raw, _ = self.request(server, "GET", "/api/wall/gallery")
+        self.assertEqual((status, json.loads(raw)), (200, {"pictures": [saved]}))
+        status, raw, _ = self.request(server, "GET", "/api/wall/gallery/" + saved)
+        self.assertEqual((status, json.loads(raw)), (200, {"pixels": PIX}))
+        self.control.set_enabled(True)
+        self.assertIsNone(self.control.current_picture())
+        status, raw, _ = self.request(server, "POST", "/api/wall/picture", {"gallery": saved, "seconds": 5})
+        self.assertEqual((status, json.loads(raw)), (200, {"picture": True, "seconds": 5}))
+        self.assertEqual(self.control.current_picture(), bytes(24576))
+        status, raw, _ = self.request(server, "POST", "/api/wall/gallery/delete", {"id": saved})
+        self.assertEqual((status, json.loads(raw)), (200, {"deleted": True}))
+        self.assertEqual(self.control.gallery_list(), [])
+
+    def test_picture_requests_are_validated(self):
+        server = self.start_wall()
+        short = base64.b64encode(bytes(24575)).decode()
+        for body in ({"pixels": short, "seconds": 5, "save": False},
+                     {"pixels": PIX[:-4] + "!!!!", "seconds": 5, "save": False},
+                     {"pixels": PIX + "\n", "seconds": 5, "save": False},
+                     {"pixels": PIX, "seconds": True, "save": False},
+                     {"pixels": PIX, "seconds": 0, "save": False},
+                     {"pixels": PIX, "seconds": 5},
+                     {"pixels": PIX, "seconds": 5, "save": False, "gallery": "0" * 16},
+                     {"gallery": "0" * 16, "seconds": 5, "save": False},
+                     {"pixels": PIX, "seconds": 5, "save": "yes"},
+                     {"pixels": 5, "seconds": 5, "save": False}):
+            status, _, _ = self.request(server, "POST", "/api/wall/picture", body)
+            self.assertEqual(status, 400, body)
+        self.assertIsNone(self.control.current_picture())
+
+    def test_unknown_or_malformed_gallery_ids_are_404(self):
+        server = self.start_wall()
+        for path in ("/api/wall/gallery/0123456789abcdef", "/api/wall/gallery/..%2Fwall-state.json",
+                     "/api/wall/gallery/0123456789ABCDEF", "/api/wall/gallery/0123456789abcdef/",
+                     "/api/wall/gallery/0123456789abcdef?x=1", "/api/wall/gallery/"):
+            status, _, _ = self.request(server, "GET", path)
+            self.assertEqual(status, 404, path)
+        status, _, _ = self.request(server, "POST", "/api/wall/picture",
+                                    {"gallery": "0123456789abcdef", "seconds": 5})
+        self.assertEqual(status, 404)
+        status, _, _ = self.request(server, "POST", "/api/wall/gallery/delete", {"id": "../x"})
+        self.assertEqual(status, 404)
+        status, _, _ = self.request(server, "POST", "/api/wall/gallery/delete", {"id": "0" * 16, "x": 1})
+        self.assertEqual(status, 400)
+
+    def test_full_gallery_is_409_and_shows_nothing(self):
+        server = self.start_wall()
+        for _ in range(50):
+            self.control.gallery_save(bytes(24576))
+        status, _, _ = self.request(server, "POST", "/api/wall/picture",
+                                    {"pixels": PIX, "seconds": 5, "save": True})
+        self.assertEqual(status, 409)
+        self.assertIsNone(self.control.current_picture())
+
+    def test_body_limits_are_per_path(self):
+        server = self.start_wall()
+        status, _, _ = self.request(server, "POST", "/api/wall/picture",
+                                    {"pixels": "A" * 41000, "seconds": 5, "save": False})
+        self.assertEqual(status, 413)
+        status, _, _ = self.request(server, "POST", "/api/wall/brightness",
+                                    {"brightness": 1, "x": "a" * 5000})
+        self.assertEqual(status, 413)
+        status, _, _ = self.request(server, "POST", "/api/wall/gallery/delete",
+                                    {"id": "a" * 5000})
+        self.assertEqual(status, 413)
+
+    def test_brightness_endpoint_and_status(self):
+        server = self.start_wall()
+        status, raw, _ = self.request(server, "POST", "/api/wall/brightness", {"brightness": 40})
+        self.assertEqual((status, json.loads(raw)), (200, {"brightness": 40}))
+        for bad in ({"brightness": 0}, {"brightness": True}, {"brightness": 40, "x": 1}):
+            status, _, _ = self.request(server, "POST", "/api/wall/brightness", bad)
+            self.assertEqual(status, 400, bad)
+        status, raw, _ = self.request(server, "GET", "/api/wall/status")
+        self.assertEqual(json.loads(raw), {"enabled": True, "brightness": 40})
+
+    def test_matrix_has_no_picture_gallery_or_brightness(self):
+        server = self.start_wall()
+        status, _, _ = self.request(server, "POST", "/api/matrix/picture",
+                                    {"pixels": PIX, "seconds": 5, "save": False})
+        self.assertEqual(status, 404)
+        status, _, _ = self.request(server, "POST", "/api/matrix/brightness", {"brightness": 5})
+        self.assertEqual(status, 404)
+        status, _, _ = self.request(server, "GET", "/api/matrix/gallery")
+        self.assertEqual(status, 404)
+
+    def test_crop_script_is_served_with_host_checks(self):
+        server = self.start_wall()
+        status, raw, headers = self.request(server, "GET", "/image-crop.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"ImageCrop", raw)
+        self.assertEqual(headers["Content-Type"], "text/javascript; charset=utf-8")
+        status, _, _ = self.request(server, "GET", "/image-crop.js", headers={"Host": "evil.example"})
+        self.assertEqual(status, 403)
+
     def test_literal_messages_queue_and_full_response(self):
         server = self.start_wall()
         for invalid in ("", "bad\nline", "\ud800", "\u0085"):
@@ -276,33 +505,45 @@ class WallControlTests(TLSFixture, unittest.TestCase):
             with self.assertRaises(SystemExit):
                 runpy.run_path(str(ROOT / "wall-display/scripts/led/up87piper.py"), run_name="__main__")
 
-    def test_wall_renders_one_time_message_when_off_and_resumes_background_when_on(self):
-        frames = []
-        background_calls = []
-        submitted = []
+    def _load_up87(self):
+        rig = types.SimpleNamespace(frames=[], background_calls=[], submitted=[], built=[])
 
         class FakeCanvas:
             def Clear(self):
                 pass
 
             def SetImage(self, image, *args, **kwargs):
-                frames.append(image)
+                rig.frames.append(image)
+
+        class FakePicture:
+            def __init__(self, raw, original=None):
+                self.raw = raw
+                self.original = original
+
+            def copy(self):
+                return FakePicture(self.raw, self)
 
         canvas = FakeCanvas()
-        matrix = types.SimpleNamespace(CreateFrameCanvas=lambda: canvas,
-                                       SwapOnVSync=lambda frame: canvas)
+        rig.matrix = types.SimpleNamespace(CreateFrameCanvas=lambda: canvas,
+                                           SwapOnVSync=lambda frame: canvas, brightness=20)
         ledbase = types.ModuleType("ledbase")
 
         def initialize_ledbase(self, drop_privileges=True):
-            self.matrix = matrix
+            self.matrix = rig.matrix
             self.drop_privileges = drop_privileges
 
         ledbase.LedBase = type("LedBase", (), {"__init__": initialize_ledbase})
 
         def drawer():
-            return types.SimpleNamespace(draw=lambda step: background_calls.append(step) or FakeImage())
+            return types.SimpleNamespace(draw=lambda step: rig.background_calls.append(step) or FakeImage())
+
+        def frombytes(mode, size, data):
+            self.assertEqual((mode, size), ("RGB", (128, 64)))
+            rig.built.append(data)
+            return FakePicture(data)
 
         stubs = {**_fake_pil(), "ledbase": ledbase}
+        stubs["PIL.Image"].frombytes = frombytes
         for module_name, class_name in (("drawerUP87", "DrawerUP87"),
                                         ("drawerYouTube", "DrawerYouTube"),
                                         ("drawerClock", "DrawerClock")):
@@ -312,7 +553,7 @@ class WallControlTests(TLSFixture, unittest.TestCase):
 
         class Decorator:
             def __init__(self, text, image, literal=False):
-                submitted.append((text, literal))
+                rig.submitted.append((text, literal))
                 self.remaining = 2
 
             def decorate(self, image):
@@ -324,35 +565,96 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         decorator.DecoratorText = Decorator
         stubs["decoratorText"] = decorator
         spec = importlib.util.spec_from_file_location("up87_test", ROOT / "wall-display/scripts/led/up87.py")
-        module = importlib.util.module_from_spec(spec)
+        rig.module = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, stubs):
-            spec.loader.exec_module(module)
-        self.assertIn("control", inspect.signature(module.UP87Matrix).parameters)
+            spec.loader.exec_module(rig.module)
+        rig.is_picture = lambda image: isinstance(image, FakePicture)
 
-        def run_frames(enabled):
-            self.control.set_enabled(enabled)
-            self.control.enqueue("[date]")
-            app = module.UP87Matrix(control=self.control)
+        def run_frames(count=4, on_frame=None):
+            app = rig.module.UP87Matrix(control=self.control)
             self.assertFalse(app.drop_privileges)
-            count = []
+            done = []
 
             def advance(seconds):
-                count.append(1)
-                if len(count) == 4:
+                done.append(1)
+                if on_frame is not None:
+                    on_frame(len(done))
+                if len(done) == count:
                     app.stop()
 
-            with patch.object(module.time, "sleep", side_effect=advance):
+            with patch.object(rig.module.time, "sleep", side_effect=advance):
                 app.run()
 
-        run_frames(False)
-        self.assertEqual(background_calls, [])
-        self.assertEqual(submitted, [("[date]", True)])
-        self.assertTrue(getattr(frames[0], "message", False))
-        self.assertFalse(getattr(frames[-1], "message", False))
-        run_frames(True)
-        self.assertGreater(len(background_calls), 0)
-        self.assertEqual(submitted[-1], ("[date]", True))
+        rig.run_frames = run_frames
+        return rig
 
+    def test_wall_renders_one_time_message_when_off_and_resumes_background_when_on(self):
+        rig = self._load_up87()
+        self.assertIn("control", inspect.signature(rig.module.UP87Matrix).parameters)
+        self.control.set_enabled(False)
+        self.control.enqueue("[date]")
+        rig.run_frames()
+        self.assertEqual(rig.background_calls, [])
+        self.assertEqual(rig.submitted, [("[date]", True)])
+        self.assertTrue(getattr(rig.frames[0], "message", False))
+        self.assertFalse(getattr(rig.frames[-1], "message", False))
+        self.control.set_enabled(True)
+        self.control.enqueue("[date]")
+        rig.run_frames()
+        self.assertGreater(len(rig.background_calls), 0)
+        self.assertEqual(rig.submitted[-1], ("[date]", True))
+
+    def test_wall_shows_picture_with_text_over_it_when_off(self):
+        rig = self._load_up87()
+        pixels = bytes(PICTURE_SIZE)
+        self.control.set_enabled(False)
+        self.control.show_picture(pixels, None)
+        self.control.enqueue("hi")
+        rig.run_frames()
+        self.assertEqual(rig.background_calls, [])
+        self.assertTrue(all(rig.is_picture(frame) for frame in rig.frames))
+        self.assertEqual(rig.built, [pixels])
+        self.assertTrue(getattr(rig.frames[0], "message", False))
+        self.assertFalse(getattr(rig.frames[0].original, "message", False))
+        self.assertFalse(getattr(rig.frames[-1], "message", False))
+
+    def test_wall_picture_pauses_rotation_and_resumes_after_expiry(self):
+        rig = self._load_up87()
+        clock = [0.0]
+        with patch.object(self.wall.time, "monotonic", side_effect=lambda: clock[0]):
+            self.control.show_picture(bytes(PICTURE_SIZE), 1)
+
+            def expire(frame):
+                if frame == 2:
+                    clock[0] = 5.0
+
+            rig.run_frames(on_frame=expire)
+        self.assertEqual([rig.is_picture(frame) for frame in rig.frames], [True, True, False, False])
+        self.assertEqual(rig.background_calls, [0, 1])
+
+    def test_wall_returns_to_dark_after_picture_when_off(self):
+        rig = self._load_up87()
+        clock = [0.0]
+        self.control.set_enabled(False)
+        with patch.object(self.wall.time, "monotonic", side_effect=lambda: clock[0]):
+            self.control.show_picture(bytes(PICTURE_SIZE), 1)
+
+            def expire(frame):
+                if frame == 2:
+                    clock[0] = 5.0
+
+            rig.run_frames(on_frame=expire)
+        self.assertEqual([rig.is_picture(frame) for frame in rig.frames], [True, True, False, False])
+        self.assertEqual(rig.background_calls, [])
+
+    def test_wall_applies_brightness_changes(self):
+        rig = self._load_up87()
+        self.control.set_brightness(70)
+        applied = []
+        rig.run_frames(on_frame=lambda frame: applied.append(rig.matrix.brightness)
+                       or (frame == 2 and self.control.set_brightness(30)))
+        self.assertEqual(applied[0], 70)
+        self.assertEqual(rig.matrix.brightness, 30)
 
 if __name__ == "__main__":
     unittest.main()

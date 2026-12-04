@@ -1,26 +1,55 @@
+import base64
 import http.client
 import ipaddress
 import json
 import os
 import queue
 import re
+import secrets
 import socket
 import ssl
 import stat
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 
 MAX_BODY = 4096
+MAX_PICTURE_BODY = 40960
+PICTURE_BYTES = 128 * 64 * 3
+DEFAULT_BRIGHTNESS = 20
+MAX_PICTURE_SECONDS = 86400
+
+
+GALLERY_LIMIT = 50
+
+
+class GalleryFull(Exception):
+    pass
+
+
+def check_picture(pixels, seconds):
+    if type(pixels) is not bytes or len(pixels) != PICTURE_BYTES:
+        raise ValueError("picture must be 128x64 RGB bytes")
+    if seconds is not None and (type(seconds) is not int
+                                or not 1 <= seconds <= MAX_PICTURE_SECONDS):
+        raise ValueError("seconds must be an integer from 1 to 86400 or null")
+
+
+def _valid_brightness(value):
+    return type(value) is int and 1 <= value <= 100
 
 
 class WallControl:
-    def __init__(self, state_path, queue_size=8):
+    def __init__(self, state_path, gallery_dir=None, queue_size=8):
         self.state_path = Path(state_path)
+        self.gallery_dir = (Path(gallery_dir) if gallery_dir is not None
+                            else self.state_path.parent / "wall-gallery")
         self.lock = threading.Lock()
+        self.gallery_lock = threading.Lock()  # disk IO stays off the display loop's lock
         self.messages = queue.Queue(maxsize=queue_size)
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -28,7 +57,26 @@ class WallControl:
             state = {"enabled": True}
         if not isinstance(state, dict) or type(state.get("enabled")) is not bool:
             raise ValueError("invalid display mode state")
+        brightness = state.get("brightness", DEFAULT_BRIGHTNESS)
+        if not _valid_brightness(brightness):
+            raise ValueError("invalid display brightness state")
         self.enabled = state["enabled"]
+        self.brightness = brightness
+        self.picture = None
+        self.picture_deadline = None
+
+    def _write_state(self, enabled, brightness):
+        self.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".mode-", dir=str(self.state_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump({"enabled": enabled, "brightness": brightness}, file)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(name, self.state_path)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
 
     def get_enabled(self):
         with self.lock:
@@ -38,18 +86,97 @@ class WallControl:
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         with self.lock:
-            self.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd, name = tempfile.mkstemp(prefix=".mode-", dir=str(self.state_path.parent))
+            self._write_state(enabled, self.brightness)
+            self.enabled = enabled
+            self.picture = None
+            self.picture_deadline = None
+
+    def get_brightness(self):
+        with self.lock:
+            return self.brightness
+
+    def set_brightness(self, brightness):
+        if not _valid_brightness(brightness):
+            raise ValueError("brightness must be an integer from 1 to 100")
+        with self.lock:
+            self._write_state(self.enabled, brightness)
+            self.brightness = brightness
+
+    def show_picture(self, pixels, seconds):
+        check_picture(pixels, seconds)
+        with self.lock:
+            self.picture = pixels
+            self.picture_deadline = None if seconds is None else time.monotonic() + seconds
+
+    def current_picture(self):
+        with self.lock:
+            if self.picture_deadline is not None and time.monotonic() >= self.picture_deadline:
+                self.picture = None
+                self.picture_deadline = None
+            return self.picture
+
+    def _gallery_path(self, picture_id):
+        if not isinstance(picture_id, str) or not re.fullmatch(r"[0-9a-f]{16}", picture_id):
+            raise KeyError(picture_id)
+        return self.gallery_dir / (picture_id + ".rgb")
+
+    def _gallery_entries(self):
+        self.gallery_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        entries = []
+        for path in self.gallery_dir.iterdir():
+            if path.suffix != ".rgb" or not re.fullmatch(r"[0-9a-f]{16}", path.stem):
+                continue
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_size == PICTURE_BYTES:
+                entries.append((info.st_mtime, path.stem))
+        entries.sort(reverse=True)
+        return [picture_id for _, picture_id in entries]
+
+    def gallery_list(self):
+        with self.gallery_lock:
+            return self._gallery_entries()
+
+    def gallery_load(self, picture_id):
+        path = self._gallery_path(picture_id)
+        with self.gallery_lock:
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as file:
-                    json.dump({"enabled": enabled}, file)
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_size != PICTURE_BYTES:
+                    raise KeyError(picture_id)
+                pixels = path.read_bytes()
+            except FileNotFoundError:
+                raise KeyError(picture_id)
+        if len(pixels) != PICTURE_BYTES:
+            raise KeyError(picture_id)
+        return pixels
+
+    def gallery_save(self, pixels):
+        if type(pixels) is not bytes or len(pixels) != PICTURE_BYTES:
+            raise ValueError("picture must be 128x64 RGB bytes")
+        with self.gallery_lock:
+            if len(self._gallery_entries()) >= GALLERY_LIMIT:
+                raise GalleryFull()
+            picture_id = secrets.token_hex(8)
+            fd, name = tempfile.mkstemp(prefix=".pic-", dir=str(self.gallery_dir))
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as file:
+                    file.write(pixels)
                     file.flush()
                     os.fsync(file.fileno())
-                os.replace(name, self.state_path)
+                os.replace(name, self.gallery_dir / (picture_id + ".rgb"))
             finally:
                 if os.path.exists(name):
                     os.unlink(name)
-            self.enabled = enabled
+            return picture_id
+
+    def gallery_delete(self, picture_id):
+        path = self._gallery_path(picture_id)
+        with self.gallery_lock:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                raise KeyError(picture_id)
 
     def enqueue(self, text):
         if (not isinstance(text, str) or not text.strip() or len(text) > 200
@@ -217,8 +344,21 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/":
             page = Path(__file__).with_name("control.html").read_bytes()
             self._send(200, page, "text/html; charset=utf-8")
+        elif self.path == "/image-crop.js":
+            script = Path(__file__).with_name("image-crop.js").read_bytes()
+            self._send(200, script, "text/javascript; charset=utf-8")
         elif self.path == "/api/wall/status":
-            self._reply(200, {"enabled": self.server.control.get_enabled()})
+            control = self.server.control
+            self._reply(200, {"enabled": control.get_enabled(), "brightness": control.get_brightness()})
+        elif self.path == "/api/wall/gallery":
+            self._reply(200, {"pictures": self.server.control.gallery_list()})
+        elif re.fullmatch(r"/api/wall/gallery/[0-9a-f]{16}", self.path):
+            try:
+                pixels = self.server.control.gallery_load(self.path.rsplit("/", 1)[1])
+            except KeyError:
+                self._reply(404, {"error": "not found"})
+                return
+            self._reply(200, {"pixels": base64.b64encode(pixels).decode("ascii")})
         elif self.path == "/api/matrix/status":
             self._forward("GET", "status")
         else:
@@ -227,21 +367,26 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._valid_host_and_origin():
             return
+        paths = {"/api/wall/mode": ("wall", "mode"), "/api/wall/message": ("wall", "message"),
+                 "/api/wall/picture": ("wall", "picture"), "/api/wall/brightness": ("wall", "brightness"),
+                 "/api/wall/gallery/delete": ("wall", "gallery_delete"),
+                 "/api/matrix/mode": ("matrix", "mode"), "/api/matrix/message": ("matrix", "message")}
+        if self.path not in paths:
+            self._reply(404, {"error": "not found"})
+            return
+        target, action = paths[self.path]
         try:
             if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
                 raise ValueError("content type")
             length = int(self.headers.get("Content-Length", ""))
             if length < 0:
                 raise ValueError("content length")
-            if length > MAX_BODY:
+            if length > (MAX_PICTURE_BODY if action == "picture" else MAX_BODY):
                 self._reply(413, {"error": "request too large"})
                 return
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("invalid body")
-            paths = {"/api/wall/mode": ("wall", "mode"), "/api/wall/message": ("wall", "message"),
-                     "/api/matrix/mode": ("matrix", "mode"), "/api/matrix/message": ("matrix", "message")}
-            target, action = paths[self.path]
             if action == "mode" and (set(body) != {"enabled"} or type(body["enabled"]) is not bool):
                 raise ValueError("invalid mode")
             if action == "message" and set(body) != {"text"}:
@@ -251,16 +396,62 @@ class _Handler(BaseHTTPRequestHandler):
             elif action == "mode":
                 self.server.control.set_enabled(body["enabled"])
                 self._reply(200, {"enabled": self.server.control.get_enabled()})
-            elif self.server.control.enqueue(body["text"]):
-                self._reply(202, {"queued": True})
+            elif action == "message":
+                if self.server.control.enqueue(body["text"]):
+                    self._reply(202, {"queued": True})
+                else:
+                    self._reply(429, {"error": "message queue full"})
+            elif action == "brightness":
+                if set(body) != {"brightness"}:
+                    raise ValueError("invalid brightness")
+                self.server.control.set_brightness(body["brightness"])
+                self._reply(200, {"brightness": self.server.control.get_brightness()})
+            elif action == "picture":
+                self._post_picture(body)
             else:
-                self._reply(429, {"error": "message queue full"})
+                if set(body) != {"id"}:
+                    raise ValueError("invalid delete")
+                try:
+                    self.server.control.gallery_delete(body["id"])
+                except KeyError:
+                    self._reply(404, {"error": "not found"})
+                    return
+                self._reply(200, {"deleted": True})
         except (ValueError, UnicodeError, KeyError):
             self._reply(400, {"error": "invalid request"})
         except socket.timeout:
             self._reply(408, {"error": "request timed out"})
         except OSError:
-            self._reply(500, {"error": "unable to save mode"})
+            self._reply(500, {"error": "unable to save"})
+
+    def _post_picture(self, body):
+        control = self.server.control
+        seconds = body.get("seconds")
+        if set(body) == {"pixels", "seconds", "save"}:
+            if not isinstance(body["pixels"], str) or type(body["save"]) is not bool:
+                raise ValueError("invalid picture")
+            pixels = base64.b64decode(body["pixels"].encode("ascii"), validate=True)
+            check_picture(pixels, seconds)
+            saved = None
+            if body["save"]:
+                try:
+                    saved = control.gallery_save(pixels)
+                except GalleryFull:
+                    self._reply(409, {"error": "gallery full"})
+                    return
+            control.show_picture(pixels, seconds)
+            self._reply(200, {"picture": True, "seconds": seconds, "saved": saved})
+        elif set(body) == {"gallery", "seconds"}:
+            check_picture(bytes(PICTURE_BYTES), seconds)
+            try:
+                pixels = control.gallery_load(body["gallery"])
+            except KeyError:
+                self._reply(404, {"error": "not found"})
+                return
+            control.show_picture(pixels, seconds)
+            self._reply(200, {"picture": True, "seconds": seconds})
+        else:
+            raise ValueError("invalid picture")
 
 
 def start_server(control, config_path):

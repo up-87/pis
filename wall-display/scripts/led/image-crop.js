@@ -1,0 +1,303 @@
+/*
+ * ImageCrop: a small, dependency-free image crop and scale selector.
+ *
+ * A fixed frame with the output's aspect ratio; the user drags the picture
+ * under it and zooms with pinch, mouse wheel or a slider. The picture always
+ * covers the frame. Works with touch and mouse (Pointer Events).
+ *
+ *   const crop = ImageCrop.create(container, {width: 128, height: 64, onChange});
+ *   await crop.load(file);  crop.rotate();  crop.toCanvas();  // width x height
+ *
+ * Browser: classic <script>, exposes window.ImageCrop. Node: module.exports
+ * (geometry only is usable without a DOM).
+ */
+(function (root) {
+  'use strict';
+
+  function clamp(value, min, max) {
+    return Math.min(Math.max(value, min), max);
+  }
+
+  // Frame pixels per source pixel at zoom 1 ("just covers the frame").
+  function coverScale(srcW, srcH, frameW, frameH) {
+    return Math.max(frameW / srcW, frameH / srcH);
+  }
+
+  function rotatedSize(width, height, quarterTurns) {
+    return quarterTurns % 2 ? {width: height, height: width} : {width: width, height: height};
+  }
+
+  function visibleSize(zoom, srcW, srcH, frameW, frameH) {
+    const scale = coverScale(srcW, srcH, frameW, frameH) * zoom;
+    return {width: Math.min(frameW / scale, srcW), height: Math.min(frameH / scale, srcH)};
+  }
+
+  // view = {x, y, zoom}: x/y are the source coordinates of the frame centre.
+  function clampOffset(view, srcW, srcH, frameW, frameH, maxZoom) {
+    const zoom = clamp(view.zoom, 1, maxZoom);
+    const size = visibleSize(zoom, srcW, srcH, frameW, frameH);
+    return {
+      x: clamp(view.x, size.width / 2, srcW - size.width / 2),
+      y: clamp(view.y, size.height / 2, srcH - size.height / 2),
+      zoom: zoom
+    };
+  }
+
+  function sourceRect(view, srcW, srcH, frameW, frameH) {
+    const size = visibleSize(view.zoom, srcW, srcH, frameW, frameH);
+    return {
+      sx: clamp(view.x - size.width / 2, 0, srcW - size.width),
+      sy: clamp(view.y - size.height / 2, 0, srcH - size.height),
+      sw: size.width,
+      sh: size.height
+    };
+  }
+
+  // Zoom by factor keeping the source point at frame fraction (fx, fy) in place.
+  function zoomAt(view, factor, fx, fy, srcW, srcH, frameW, frameH, maxZoom) {
+    const before = sourceRect(view, srcW, srcH, frameW, frameH);
+    const px = before.sx + fx * before.sw;
+    const py = before.sy + fy * before.sh;
+    const zoom = clamp(view.zoom * factor, 1, maxZoom);
+    const size = visibleSize(zoom, srcW, srcH, frameW, frameH);
+    return clampOffset({
+      x: px - fx * size.width + size.width / 2,
+      y: py - fy * size.height + size.height / 2,
+      zoom: zoom
+    }, srcW, srcH, frameW, frameH, maxZoom);
+  }
+
+  const STYLE = '.imgcrop-frame{display:block;width:100%;touch-action:none;cursor:grab;' +
+    'background:#222;border-radius:6px;user-select:none;-webkit-user-select:none}' +
+    '.imgcrop-frame:active{cursor:grabbing}.imgcrop-zoom{display:block;width:100%;margin-top:.5rem}';
+
+  function injectStyle(doc) {
+    if (doc.getElementById('imgcrop-style')) return;
+    const style = doc.createElement('style');
+    style.id = 'imgcrop-style';
+    style.textContent = STYLE;
+    doc.head.appendChild(style);
+  }
+
+  async function decode(blob) {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        return await createImageBitmap(blob, {imageOrientation: 'from-image'});
+      } catch (error) { /* fall back to <img> */ }
+    }
+    const url = URL.createObjectURL(blob);
+    try {
+      const img = new Image();
+      img.decoding = 'async';
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = () => reject(new Error('Unsupported image'));
+        img.src = url;
+      });
+      return img;
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function create(container, options) {
+    const opts = Object.assign({maxZoom: 8, maxSource: 2048, onChange: null}, options);
+    const outW = opts.width;
+    const outH = opts.height;
+    if (!(outW > 0 && outH > 0)) throw new Error('width and height are required');
+    const doc = container.ownerDocument;
+    injectStyle(doc);
+
+    const frame = doc.createElement('canvas');
+    frame.className = 'imgcrop-frame';
+    frame.style.aspectRatio = outW + ' / ' + outH;
+    const slider = doc.createElement('input');
+    slider.type = 'range';
+    slider.className = 'imgcrop-zoom';
+    slider.min = '1';
+    slider.max = String(opts.maxZoom);
+    slider.step = '0.01';
+    slider.value = '1';
+    slider.disabled = true;
+    slider.setAttribute('aria-label', 'Zoom');
+    container.append(frame, slider);
+
+    let base = null;      // downscaled, unrotated picture
+    let source = null;    // base rotated by quarterTurns
+    let quarterTurns = 0;
+    let view = null;
+    const pointers = new Map();
+    let pinch = null;
+
+    function geometryArgs() {
+      return [source.width, source.height, outW, outH];
+    }
+
+    function draw() {
+      const cssW = frame.clientWidth;
+      if (!cssW) return;
+      const ratio = root.devicePixelRatio || 1;
+      const w = Math.round(cssW * ratio);
+      const h = Math.round(cssW * outH / outW * ratio);
+      if (frame.width !== w || frame.height !== h) {
+        frame.width = w;
+        frame.height = h;
+      }
+      const ctx = frame.getContext('2d');
+      ctx.clearRect(0, 0, w, h);
+      if (!source) return;
+      const r = sourceRect(view, ...geometryArgs());
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(source, r.sx, r.sy, r.sw, r.sh, 0, 0, w, h);
+    }
+
+    function update(next) {
+      view = clampOffset(next, ...geometryArgs(), opts.maxZoom);
+      slider.value = String(view.zoom);
+      draw();
+      if (opts.onChange) opts.onChange();
+    }
+
+    function rebuildSource() {
+      const size = rotatedSize(base.width, base.height, quarterTurns);
+      source = doc.createElement('canvas');
+      source.width = size.width;
+      source.height = size.height;
+      const ctx = source.getContext('2d');
+      ctx.translate(size.width / 2, size.height / 2);
+      ctx.rotate(quarterTurns * Math.PI / 2);
+      ctx.drawImage(base, -base.width / 2, -base.height / 2);
+      update({x: size.width / 2, y: size.height / 2, zoom: 1});
+    }
+
+    function zoomBy(factor, fx, fy) {
+      if (!source) return;
+      update(zoomAt(view, factor, fx, fy, ...geometryArgs(), opts.maxZoom));
+    }
+
+    function framePoint(event) {
+      const rect = frame.getBoundingClientRect();
+      return {fx: (event.clientX - rect.left) / rect.width, fy: (event.clientY - rect.top) / rect.height};
+    }
+
+    function onPointerDown(event) {
+      if (!source) return;
+      frame.setPointerCapture(event.pointerId);
+      pointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
+      pinch = null;
+    }
+
+    function onPointerMove(event) {
+      const last = pointers.get(event.pointerId);
+      if (!last || !source) return;
+      event.preventDefault();
+      pointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
+      if (pointers.size === 1) {
+        const rect = frame.getBoundingClientRect();
+        const r = sourceRect(view, ...geometryArgs());
+        update({
+          x: view.x - (event.clientX - last.x) * r.sw / rect.width,
+          y: view.y - (event.clientY - last.y) * r.sh / rect.height,
+          zoom: view.zoom
+        });
+      } else if (pointers.size === 2) {
+        const [a, b] = Array.from(pointers.values());
+        const distance = Math.hypot(a.x - b.x, a.y - b.y);
+        const rect = frame.getBoundingClientRect();
+        const fx = ((a.x + b.x) / 2 - rect.left) / rect.width;
+        const fy = ((a.y + b.y) / 2 - rect.top) / rect.height;
+        if (pinch && pinch.distance > 0) zoomBy(distance / pinch.distance, fx, fy);
+        pinch = {distance: distance};
+      }
+    }
+
+    function onPointerUp(event) {
+      pointers.delete(event.pointerId);
+      pinch = null;
+    }
+
+    function onWheel(event) {
+      if (!source) return;
+      event.preventDefault();
+      const point = framePoint(event);
+      zoomBy(Math.exp(-event.deltaY * 0.0015), point.fx, point.fy);
+    }
+
+    function onSlider() {
+      if (source) zoomBy(Number(slider.value) / view.zoom, 0.5, 0.5);
+    }
+
+    frame.addEventListener('pointerdown', onPointerDown);
+    frame.addEventListener('pointermove', onPointerMove);
+    frame.addEventListener('pointerup', onPointerUp);
+    frame.addEventListener('pointercancel', onPointerUp);
+    frame.addEventListener('lostpointercapture', onPointerUp);
+    frame.addEventListener('wheel', onWheel, {passive: false});
+    slider.addEventListener('input', onSlider);
+    const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(draw) : null;
+    if (resizeObserver) resizeObserver.observe(frame);
+
+    return {
+      async load(blob) {
+        const image = await decode(blob);
+        const width = image.naturalWidth || image.width;
+        const height = image.naturalHeight || image.height;
+        if (!width || !height) throw new Error('Unsupported image');
+        const scale = Math.min(1, opts.maxSource / Math.max(width, height));
+        base = doc.createElement('canvas');
+        base.width = Math.max(1, Math.round(width * scale));
+        base.height = Math.max(1, Math.round(height * scale));
+        const ctx = base.getContext('2d');
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(image, 0, 0, base.width, base.height);
+        if (image.close) image.close();
+        quarterTurns = 0;
+        slider.disabled = false;
+        rebuildSource();
+      },
+      rotate() {
+        if (!base) return;
+        quarterTurns = (quarterTurns + 1) % 4;
+        rebuildSource();
+      },
+      toCanvas() {
+        const out = doc.createElement('canvas');
+        out.width = outW;
+        out.height = outH;
+        if (source) {
+          const ctx = out.getContext('2d');
+          const r = sourceRect(view, ...geometryArgs());
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(source, r.sx, r.sy, r.sw, r.sh, 0, 0, outW, outH);
+        }
+        return out;
+      },
+      hasImage() {
+        return source !== null;
+      },
+      clear() {
+        base = source = view = null;
+        pointers.clear();
+        slider.value = '1';
+        slider.disabled = true;
+        draw();
+        if (opts.onChange) opts.onChange();
+      },
+      destroy() {
+        if (resizeObserver) resizeObserver.disconnect();
+        slider.removeEventListener('input', onSlider);
+        frame.remove();
+        slider.remove();
+        base = source = view = null;
+      }
+    };
+  }
+
+  const api = {
+    create: create,
+    geometry: {coverScale: coverScale, rotatedSize: rotatedSize, clampOffset: clampOffset,
+               sourceRect: sourceRect, zoomAt: zoomAt}
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  else root.ImageCrop = api;
+})(typeof window !== 'undefined' ? window : this);

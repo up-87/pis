@@ -24,6 +24,7 @@
         "drawerClock.py",
         "drawerUP87.py",
         "drawerYouTube.py",
+        "image-crop.js",
         "image-scroller.py",
         "ledargbase.py",
         "ledbase.py",
