@@ -15,9 +15,7 @@
 </head>
 <body>
   <h1>Display control</h1>
-  <p>Home network only. This connection is not encrypted.</p>
-  <label for="token">Control password</label>
-  <input id="token" type="password" autocomplete="off">
+  <p>Home network only. Anyone who can reach this page can control the displays.</p>
   <label for="target">Display</label>
   <select id="target"><option value="wall">Wall</option><option value="matrix">Matrix</option></select>
   <p><button id="status" type="button">Check mode</button><button id="on" type="button">Turn on</button><button id="off" type="button">Turn off</button></p>
@@ -31,10 +29,9 @@
     const result = document.getElementById('result');
     async function send(action, body) {
       const target = document.getElementById('target').value;
-      const token = document.getElementById('token').value;
       result.textContent = 'Sending…';
       try {
-        const headers = {'X-Display-Token': token};
+        const headers = {};
         if (body !== undefined) headers['Content-Type'] = 'application/json';
         const response = await fetch('/api/' + target + '/' + action, {
           method: body === undefined ? 'GET' : 'POST', headers,

@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from test_matrix_control import TOKEN as MATRIX_TOKEN, load_control
+from test_matrix_control import TOKEN as MATRIX_TOKEN, TLSFixture, load_control
 from test_display_regressions import FakeImage, _fake_pil
 
 
@@ -22,7 +22,7 @@ PATH = ROOT / "wall-display/scripts/led/wall_control.py"
 TOKEN = "b" * 40
 
 
-class WallControlTests(unittest.TestCase):
+class WallControlTests(TLSFixture, unittest.TestCase):
     def setUp(self):
         self.assertTrue(PATH.exists(), "wall control is not implemented")
         spec = importlib.util.spec_from_file_location("wall_control_test", PATH)
@@ -39,31 +39,37 @@ class WallControlTests(unittest.TestCase):
         path.chmod(0o600)
         return path
 
-    def start_matrix(self):
+    def start_matrix(self, **overrides):
         module = load_control(self)
         control = module.MatrixControl(self.root / "matrix-state.json")
-        path = self.write_config("matrix.json", {
+        config = {
             "bind_address": "127.0.0.1", "port": 0,
-            "token": MATRIX_TOKEN, "allowed_peer": "127.0.0.1"})
+            "token": MATRIX_TOKEN, "allowed_peer": "127.0.0.1",
+            "tls_cert": str(self.cert), "tls_key": str(self.key)}
+        config.update(overrides)
+        path = self.write_config("matrix.json", config)
         server = module.start_server(control, path)
+        self.assertIsNotNone(server)
         self.addCleanup(server.stop)
         return control, server
 
     def start_wall(self, matrix_port=1, **overrides):
-        config = {"bind_address": "127.0.0.1", "port": 0, "token": TOKEN,
+        config = {"bind_address": "127.0.0.1", "port": 0,
                   "allowed_hosts": ["127.0.0.1"],
-                  "matrix_url": "http://127.0.0.1:{}".format(matrix_port),
-                  "matrix_token": MATRIX_TOKEN}
+                  "matrix_url": "https://127.0.0.1:{}".format(matrix_port),
+                  "matrix_token": MATRIX_TOKEN, "matrix_ca": str(self.cert),
+                  "tls_cert": str(self.cert), "tls_key": str(self.key)}
         config.update(overrides)
         path = self.write_config("wall.json", config)
         server = self.wall.start_server(self.control, path)
+        self.assertIsNotNone(server)
         self.addCleanup(server.stop)
         return server
 
     def request(self, server, method, path, body=None, headers=None):
-        conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+        conn = self.https_connection(server)
         self.addCleanup(conn.close)
-        request_headers = {"X-Display-Token": TOKEN}
+        request_headers = {}
         if body is not None:
             request_headers["Content-Type"] = "application/json"
             body = json.dumps(body).encode("utf-8")
@@ -77,6 +83,15 @@ class WallControlTests(unittest.TestCase):
         self.assertIsNone(self.wall.start_server(self.control, self.root / "missing.json"))
         path = self.write_config("invalid.json", {"token": "short"})
         self.assertIsNone(self.wall.start_server(self.control, path))
+        config = {"bind_address": "127.0.0.1", "port": 0, "allowed_hosts": ["127.0.0.1"],
+                  "matrix_url": "http://127.0.0.1:8766", "matrix_token": MATRIX_TOKEN,
+                  "matrix_ca": str(self.cert), "tls_cert": str(self.cert), "tls_key": str(self.key)}
+        path = self.write_config("invalid.json", config)
+        self.assertIsNone(self.wall.start_server(self.control, path))
+        config["matrix_url"] = "https://127.0.0.1:8766"
+        config["matrix_ca"] = str(self.root / "missing.crt")
+        path = self.write_config("invalid.json", config)
+        self.assertIsNone(self.wall.start_server(self.control, path))
 
     def test_page_is_available_without_embedding_password(self):
         server = self.start_wall()
@@ -85,10 +100,9 @@ class WallControlTests(unittest.TestCase):
         self.assertIn(b"text/html", headers["Content-Type"].encode())
         self.assertNotIn(TOKEN.encode(), body)
 
-    def test_wall_api_requires_authentication_and_rejects_cross_origin_and_host(self):
+    def test_wall_api_rejects_cross_origin_and_host(self):
         server = self.start_wall()
-        for headers, expected in (({"X-Display-Token": "wrong"}, 401),
-                                  ({"Origin": "http://evil.example"}, 403),
+        for headers, expected in (({"Origin": "https://evil.example"}, 403),
                                   ({"Host": "evil.example"}, 403)):
             status, _, _ = self.request(server, "POST", "/api/wall/mode",
                                         {"enabled": False}, headers)
@@ -97,11 +111,55 @@ class WallControlTests(unittest.TestCase):
         status, _, _ = self.request(server, "POST", "/api/wall/mode", {"enabled": False})
         self.assertEqual(status, 200)
         self.assertFalse(self.wall.WallControl(self.root / "wall-state.json").get_enabled())
+        host, port = server.server_address
+        status, _, _ = self.request(server, "POST", "/api/wall/mode", {"enabled": True},
+                                    {"Origin": "https://{}:{}".format(host, port)})
+        self.assertEqual(status, 200)
+
+    def test_legacy_wall_token_is_accepted_but_not_required(self):
+        server = self.start_wall(token=TOKEN)
+        status, _, _ = self.request(server, "GET", "/api/wall/status")
+        self.assertEqual(status, 200)
+
+    def test_wall_rejects_plain_http(self):
+        server = self.start_wall()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+        self.addCleanup(conn.close)
+        with self.assertRaises((OSError, http.client.HTTPException)):
+            conn.request("GET", "/")
+            conn.getresponse()
+
+    def test_stalled_tls_handshake_does_not_block_wall(self):
+        server = self.start_wall()
+        with socket.create_connection(server.server_address, timeout=5):
+            status, _, _ = self.request(server, "GET", "/api/wall/status")
+        self.assertEqual(status, 200)
+
+    def test_untrusted_matrix_certificate_is_rejected(self):
+        matrix_control, matrix = self.start_matrix()
+        server = self.start_wall(matrix_port=matrix.server_address[1], matrix_ca=str(self.other_cert))
+        status, _, _ = self.request(server, "POST", "/api/matrix/mode", {"enabled": False})
+        self.assertEqual(status, 502)
+        self.assertTrue(matrix_control.get_enabled())
+
+    def test_matrix_certificate_must_match_its_address(self):
+        matrix_control, matrix = self.start_matrix(tls_cert=str(self.other_cert), tls_key=str(self.other_key))
+        server = self.start_wall(matrix_port=matrix.server_address[1], matrix_ca=str(self.other_cert))
+        status, _, _ = self.request(server, "POST", "/api/matrix/mode", {"enabled": False})
+        self.assertEqual(status, 502)
+        self.assertTrue(matrix_control.get_enabled())
+
+    def test_matrix_secret_is_still_required(self):
+        matrix_control, matrix = self.start_matrix()
+        server = self.start_wall(matrix_port=matrix.server_address[1], matrix_token="c" * 40)
+        status, _, _ = self.request(server, "POST", "/api/matrix/mode", {"enabled": False})
+        self.assertEqual(status, 502)
+        self.assertTrue(matrix_control.get_enabled())
 
     def test_partial_request_times_out_without_blocking_next_request(self):
         server = self.start_wall()
         host, port = server.server_address
-        with socket.create_connection(server.server_address, timeout=5) as conn:
+        with self.tls_socket(server) as conn:
             request = ("POST /api/wall/message HTTP/1.0\r\nHost: {}:{}\r\n"
                        "X-Display-Token: {}\r\nContent-Type: application/json\r\n"
                        "Content-Length: 20\r\n\r\n{{").format(host, port, TOKEN)
@@ -113,7 +171,7 @@ class WallControlTests(unittest.TestCase):
 
     def test_malformed_json_is_rejected(self):
         server = self.start_wall()
-        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+        conn = self.https_connection(server, timeout=3)
         self.addCleanup(conn.close)
         conn.request("POST", "/api/wall/message", body=b"{", headers={"X-Display-Token": TOKEN,
                                                                        "Content-Type": "application/json"})
@@ -126,7 +184,7 @@ class WallControlTests(unittest.TestCase):
 
         def trickle():
             try:
-                with socket.create_connection(server.server_address, timeout=1) as conn:
+                with self.tls_socket(server, timeout=1) as conn:
                     host, port = server.server_address
                     request = ("POST /api/wall/message HTTP/1.0\r\nHost: {}:{}\r\n"
                                "X-Display-Token: {}\r\nContent-Type: application/json\r\n"
@@ -143,7 +201,7 @@ class WallControlTests(unittest.TestCase):
         self.addCleanup(done.set)
         self.assertTrue(sent.wait(2))
         time.sleep(0.2)
-        conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+        conn = self.https_connection(server)
         self.addCleanup(conn.close)
         conn.request("GET", "/api/wall/status", headers={"X-Display-Token": TOKEN})
         self.assertEqual(conn.getresponse().status, 200)
@@ -168,6 +226,9 @@ class WallControlTests(unittest.TestCase):
     def test_matrix_requests_are_forwarded_and_errors_are_reported(self):
         matrix_control, matrix = self.start_matrix()
         server = self.start_wall(matrix_port=matrix.server_address[1])
+        status, raw, _ = self.request(server, "GET", "/api/matrix/status")
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(raw)["enabled"])
         status, _, _ = self.request(server, "POST", "/api/matrix/mode", {"enabled": False})
         self.assertEqual(status, 200)
         self.assertFalse(matrix_control.get_enabled())

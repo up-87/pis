@@ -1,4 +1,3 @@
-import hmac
 import http.client
 import ipaddress
 import json
@@ -6,6 +5,7 @@ import os
 import queue
 import re
 import socket
+import ssl
 import stat
 import tempfile
 import threading
@@ -79,31 +79,35 @@ def _read_config(path):
         bind = str(ipaddress.IPv4Address(config["bind_address"]))
         port = config["port"]
         hosts = config["allowed_hosts"]
-        token = config["token"]
         matrix_token = config["matrix_token"]
+        tls_cert = config["tls_cert"]
+        tls_key = config["tls_key"]
+        matrix_ca = config["matrix_ca"]
         matrix = urlsplit(config["matrix_url"])
         matrix_ip = str(ipaddress.IPv4Address(matrix.hostname))
         if (bind == "0.0.0.0" or type(port) is not int or not 0 <= port <= 65535
                 or not isinstance(hosts, list) or not hosts
                 or any(not isinstance(host, str) or not re.fullmatch(r"[a-zA-Z0-9.-]+", host) for host in hosts)
-                or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32,128}", token)
                 or not isinstance(matrix_token, str) or not re.fullmatch(r"[0-9a-f]{32,128}", matrix_token)
-                or token == matrix_token or matrix.scheme != "http" or not matrix.port
+                or any(not isinstance(value, str) or not value for value in (tls_cert, tls_key, matrix_ca))
+                or matrix.scheme != "https" or not matrix.port
                 or matrix.username or matrix.password or matrix.path not in ("", "/")
                 or matrix.query or matrix.fragment):
             return None
         return {"bind_address": bind, "port": port, "allowed_hosts": [host.lower() for host in hosts],
-                "token": token, "matrix_token": matrix_token, "matrix_ip": matrix_ip,
-                "matrix_port": matrix.port}
+                "matrix_token": matrix_token, "matrix_ip": matrix_ip, "matrix_port": matrix.port,
+                "tls_cert": tls_cert, "tls_key": tls_key, "matrix_ca": matrix_ca}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
 class _Server(HTTPServer):
-    def __init__(self, address, control, config):
+    def __init__(self, address, control, config, tls_context, matrix_context):
         super().__init__(address, _Handler)
         self.control = control
         self.config = config
+        self.tls_context = tls_context
+        self.matrix_context = matrix_context
         self.deadlines = {}
         self.thread = threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         self.thread.start()
@@ -111,11 +115,20 @@ class _Server(HTTPServer):
 
     def get_request(self):
         sock, address = super().get_request()
-        sock.settimeout(2)
-        timer = threading.Timer(3, self._abort_request, args=(sock,))
-        timer.daemon = True
-        self.deadlines[sock] = timer
-        timer.start()
+        try:
+            sock.settimeout(2)
+            sock = self.tls_context.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+            timer = threading.Timer(3, self._abort_request, args=(sock,))
+            timer.daemon = True
+            self.deadlines[sock] = timer
+            timer.start()
+            sock.do_handshake()
+        except OSError:
+            timer = self.deadlines.pop(sock, None)
+            if timer is not None:
+                timer.cancel()
+            sock.close()
+            raise
         return sock, address
 
     @staticmethod
@@ -170,21 +183,15 @@ class _Handler(BaseHTTPRequestHandler):
         except ValueError:
             valid = False
         origin = self.headers.get("Origin")
-        if not valid or (origin is not None and origin != "http://" + host):
+        if not valid or (origin is not None and origin != "https://" + host):
             self._reply(403, {"error": "forbidden"})
-            return False
-        return True
-
-    def _authorized(self):
-        token = self.headers.get("X-Display-Token", "")
-        if not hmac.compare_digest(token.encode("utf-8"), self.server.config["token"].encode("ascii")):
-            self._reply(401, {"error": "unauthorized"})
             return False
         return True
 
     def _forward(self, method, action, body=None):
         config = self.server.config
-        connection = http.client.HTTPConnection(config["matrix_ip"], config["matrix_port"], timeout=2)
+        connection = http.client.HTTPSConnection(config["matrix_ip"], config["matrix_port"], timeout=2,
+                                                 context=self.server.matrix_context)
         headers = {"X-Display-Token": config["matrix_token"]}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -210,16 +217,15 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/":
             page = Path(__file__).with_name("control.html").read_bytes()
             self._send(200, page, "text/html; charset=utf-8")
-        elif self._authorized():
-            if self.path == "/api/wall/status":
-                self._reply(200, {"enabled": self.server.control.get_enabled()})
-            elif self.path == "/api/matrix/status":
-                self._forward("GET", "status")
-            else:
-                self._reply(404, {"error": "not found"})
+        elif self.path == "/api/wall/status":
+            self._reply(200, {"enabled": self.server.control.get_enabled()})
+        elif self.path == "/api/matrix/status":
+            self._forward("GET", "status")
+        else:
+            self._reply(404, {"error": "not found"})
 
     def do_POST(self):
-        if not self._valid_host_and_origin() or not self._authorized():
+        if not self._valid_host_and_origin():
             return
         try:
             if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
@@ -261,4 +267,11 @@ def start_server(control, config_path):
     config = _read_config(config_path)
     if config is None:
         return None
-    return _Server((config["bind_address"], config["port"]), control, config)
+    try:
+        tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_context.load_cert_chain(config["tls_cert"], config["tls_key"])
+        matrix_context = ssl.create_default_context(cafile=config["matrix_ca"])
+    except (OSError, ValueError):
+        return None
+    return _Server((config["bind_address"], config["port"]), control, config,
+                   tls_context, matrix_context)

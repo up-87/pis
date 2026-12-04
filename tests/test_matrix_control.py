@@ -3,6 +3,8 @@ import importlib.util
 import inspect
 import json
 import socket
+import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -27,7 +29,33 @@ def load_control(test):
     return module
 
 
-class MatrixControlTests(unittest.TestCase):
+class TLSFixture:
+    @classmethod
+    def setUpClass(cls):
+        cls.tls_temp = tempfile.TemporaryDirectory()
+        root = Path(cls.tls_temp.name)
+        cls.cert, cls.key = root / "server.crt", root / "server.key"
+        cls.other_cert, other_key = root / "other.crt", root / "other.key"
+        for cert, key, ip in ((cls.cert, cls.key, "127.0.0.1"),
+                              (cls.other_cert, other_key, "127.0.0.2")):
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                            "-keyout", str(key), "-out", str(cert), "-days", "1",
+                            "-subj", "/CN=" + ip, "-addext", "subjectAltName=IP:" + ip],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cls.other_key = other_key
+        cls.addClassCleanup(cls.tls_temp.cleanup)
+
+    def https_connection(self, server, timeout=5):
+        return http.client.HTTPSConnection(*server.server_address, timeout=timeout,
+                                           context=ssl.create_default_context(cafile=str(self.cert)))
+
+    def tls_socket(self, server, timeout=5):
+        sock = socket.create_connection(server.server_address, timeout=timeout)
+        return ssl.create_default_context(cafile=str(self.cert)).wrap_socket(
+            sock, server_hostname="127.0.0.1")
+
+
+class MatrixControlTests(TLSFixture, unittest.TestCase):
     def setUp(self):
         self.module = load_control(self)
         self.temp = tempfile.TemporaryDirectory()
@@ -37,17 +65,19 @@ class MatrixControlTests(unittest.TestCase):
 
     def start_server(self, **overrides):
         config = {"bind_address": "127.0.0.1", "port": 0, "token": TOKEN,
-                  "allowed_peer": "127.0.0.1"}
+                  "allowed_peer": "127.0.0.1", "tls_cert": str(self.cert),
+                  "tls_key": str(self.key)}
         config.update(overrides)
         path = self.root / "config.json"
         path.write_text(json.dumps(config), encoding="utf-8")
         path.chmod(0o600)
         server = self.module.start_server(self.control, path)
+        self.assertIsNotNone(server)
         self.addCleanup(server.stop)
         return server
 
     def request(self, server, method, path, body=None, headers=None):
-        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+        conn = self.https_connection(server, timeout=3)
         self.addCleanup(conn.close)
         request_headers = {"X-Display-Token": TOKEN}
         if body is not None:
@@ -94,6 +124,34 @@ class MatrixControlTests(unittest.TestCase):
         path.chmod(0o644)
         self.assertIsNone(self.module.start_server(self.control, path))
 
+    def test_matrix_requires_tls_configuration(self):
+        path = self.root / "config.json"
+        path.write_text(json.dumps({"bind_address": "127.0.0.1", "port": 0,
+                                    "token": TOKEN, "allowed_peer": "127.0.0.1"}))
+        path.chmod(0o600)
+        server = self.module.start_server(self.control, path)
+        if server is not None:
+            server.stop()
+        self.assertIsNone(server)
+        path.write_text(json.dumps({"bind_address": "127.0.0.1", "port": 0,
+                                    "token": TOKEN, "allowed_peer": "127.0.0.1",
+                                    "tls_cert": str(self.cert), "tls_key": str(self.root / "missing.key")}))
+        self.assertIsNone(self.module.start_server(self.control, path))
+
+    def test_matrix_rejects_plain_http(self):
+        server = self.start_server()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+        self.addCleanup(conn.close)
+        with self.assertRaises((OSError, http.client.HTTPException)):
+            conn.request("GET", "/status", headers={"X-Display-Token": TOKEN})
+            conn.getresponse()
+
+    def test_stalled_tls_handshake_does_not_block_matrix(self):
+        server = self.start_server()
+        with socket.create_connection(server.server_address, timeout=5):
+            status, _ = self.request(server, "GET", "/status")
+        self.assertEqual(status, 200)
+
     def test_api_authenticates_and_changes_mode(self):
         server = self.start_server()
         status, _ = self.request(server, "POST", "/mode", {"enabled": False},
@@ -133,7 +191,7 @@ class MatrixControlTests(unittest.TestCase):
 
     def test_partial_request_times_out_without_blocking_next_request(self):
         server = self.start_server()
-        with socket.create_connection(server.server_address, timeout=5) as conn:
+        with self.tls_socket(server) as conn:
             conn.sendall(("POST /message HTTP/1.0\r\nX-Display-Token: " + TOKEN
                           + "\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{").encode())
             response = conn.recv(4096)
@@ -143,7 +201,7 @@ class MatrixControlTests(unittest.TestCase):
 
     def test_malformed_json_is_rejected(self):
         server = self.start_server()
-        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+        conn = self.https_connection(server, timeout=3)
         self.addCleanup(conn.close)
         conn.request("POST", "/message", body=b"{", headers={"X-Display-Token": TOKEN,
                                                               "Content-Type": "application/json"})
@@ -156,7 +214,7 @@ class MatrixControlTests(unittest.TestCase):
 
         def trickle():
             try:
-                with socket.create_connection(server.server_address, timeout=1) as conn:
+                with self.tls_socket(server, timeout=1) as conn:
                     conn.sendall(("POST /message HTTP/1.0\r\nX-Display-Token: " + TOKEN
                                   + "\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{").encode())
                     sent.set()
@@ -170,7 +228,7 @@ class MatrixControlTests(unittest.TestCase):
         self.addCleanup(done.set)
         self.assertTrue(sent.wait(2))
         time.sleep(0.2)
-        conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+        conn = self.https_connection(server)
         self.addCleanup(conn.close)
         conn.request("GET", "/status", headers={"X-Display-Token": TOKEN})
         self.assertEqual(conn.getresponse().status, 200)

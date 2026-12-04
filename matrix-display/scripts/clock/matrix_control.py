@@ -5,6 +5,7 @@ import os
 import queue
 import re
 import socket
+import ssl
 import stat
 import tempfile
 import threading
@@ -78,19 +79,25 @@ def _read_config(path):
         peer = str(ipaddress.IPv4Address(config["allowed_peer"]))
         port = config["port"]
         token = config["token"]
+        tls_cert = config["tls_cert"]
+        tls_key = config["tls_key"]
         if (bind == "0.0.0.0" or type(port) is not int or not 0 <= port <= 65535
-                or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32,128}", token)):
+                or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{32,128}", token)
+                or not isinstance(tls_cert, str) or not tls_cert
+                or not isinstance(tls_key, str) or not tls_key):
             return None
-        return {"bind_address": bind, "allowed_peer": peer, "port": port, "token": token}
+        return {"bind_address": bind, "allowed_peer": peer, "port": port, "token": token,
+                "tls_cert": tls_cert, "tls_key": tls_key}
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
 class _Server(HTTPServer):
-    def __init__(self, address, control, config):
+    def __init__(self, address, control, config, tls_context):
         super().__init__(address, _Handler)
         self.control = control
         self.config = config
+        self.tls_context = tls_context
         self.deadlines = {}
         self.thread = threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
         self.thread.start()
@@ -98,11 +105,20 @@ class _Server(HTTPServer):
 
     def get_request(self):
         sock, address = super().get_request()
-        sock.settimeout(2)
-        timer = threading.Timer(3, self._abort_request, args=(sock,))
-        timer.daemon = True
-        self.deadlines[sock] = timer
-        timer.start()
+        try:
+            sock.settimeout(2)
+            sock = self.tls_context.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+            timer = threading.Timer(3, self._abort_request, args=(sock,))
+            timer.daemon = True
+            self.deadlines[sock] = timer
+            timer.start()
+            sock.do_handshake()
+        except OSError:
+            timer = self.deadlines.pop(sock, None)
+            if timer is not None:
+                timer.cancel()
+            sock.close()
+            raise
         return sock, address
 
     @staticmethod
@@ -197,4 +213,9 @@ def start_server(control, config_path):
     config = _read_config(config_path)
     if config is None:
         return None
-    return _Server((config["bind_address"], config["port"]), control, config)
+    try:
+        tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls_context.load_cert_chain(config["tls_cert"], config["tls_key"])
+    except (OSError, ValueError):
+        return None
+    return _Server((config["bind_address"], config["port"]), control, config, tls_context)
