@@ -638,8 +638,8 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/":
             page = Path(__file__).with_name("control.html").read_bytes()
             self._send(200, page, "text/html; charset=utf-8")
-        elif self.path == "/image-crop.js":
-            script = Path(__file__).with_name("image-crop.js").read_bytes()
+        elif self.path in ("/image-crop.js", "/video-encode.js"):
+            script = Path(__file__).with_name(self.path[1:]).read_bytes()
             self._send(200, script, "text/javascript; charset=utf-8")
         elif self.path == "/api/wall/status":
             control = self.server.control

@@ -659,6 +659,15 @@ class WallVideoTests(TLSFixture, unittest.TestCase):
                                      "temp_dir": "/run/displays-video"}))
         self.assertEqual(calls[1:], ["clean_temp", "server", "start"])
 
+    def test_encode_script_is_served_with_host_checks(self):
+        server = self.start_wall()
+        status, raw, headers = self.request(server, "GET", "/video-encode.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"VideoEncode", raw)
+        self.assertEqual(headers["Content-Type"], "text/javascript; charset=utf-8")
+        status, _, _ = self.request(server, "GET", "/video-encode.js", headers={"Host": "evil.example"})
+        self.assertEqual(status, 403)
+
     def test_matrix_has_no_video(self):
         server = self.start_wall()
         for path in ("/api/matrix/video", "/api/matrix/video/stop"):
