@@ -374,7 +374,7 @@ old wall code with the new wall config also disables its listener; restoring
 the old software after a rollback requires restoring the old config as well.
 
 Open `https://<wall-ip>:8765/` on the phone or PC, bypass the self-signed
-certificate warning, select a display, and use the controls without a
+certificate warning, pick the Wall or Matrix tab, and use the controls without a
 password. The wall page is unavailable when the wall Pi is unavailable.
 
 ### API

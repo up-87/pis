@@ -94,7 +94,6 @@ const context = {
     return {ok: r.ok, status: r.status, json: async () => r.data};
   }
 };
-el('target').value = 'wall';
 el('seconds').value = '30';
 vm.runInNewContext(script, context);
 const last = () => requests[requests.length - 1];
@@ -113,18 +112,23 @@ const body = request => JSON.parse(request.options.body);
   assert.deepStrictEqual([crops[0].options.width, crops[0].options.height], [128, 64]);
   assert.strictEqual(el('show-picture').disabled, true);
 
-  // Wall-only sections follow the display selector.
-  el('target').value = 'matrix';
-  fire(el('target'), 'change');
+  // The display is chosen with tabs; Wall starts selected.
+  assert.ok(!/<select id="target"/.test(html));
+  assert.ok(/role="tablist"/.test(html));
+  assert.strictEqual(el('tab-wall')['aria-selected'], 'true');
+  assert.strictEqual(el('tab-matrix')['aria-selected'], 'false');
+  // Wall-only sections follow the selected tab.
+  fire(el('tab-matrix'), 'click');
+  assert.strictEqual(el('tab-matrix')['aria-selected'], 'true');
+  assert.strictEqual(el('tab-wall')['aria-selected'], 'false');
   assert.strictEqual(el('picture-section').hidden, true);
   assert.strictEqual(el('brightness-section').hidden, true);
-  el('target').value = 'wall';
-  fire(el('target'), 'change');
+  fire(el('tab-wall'), 'click');
   assert.strictEqual(el('picture-section').hidden, false);
   assert.strictEqual(el('brightness-section').hidden, false);
 
-  // Existing mode and message controls.
-  el('target').value = 'matrix';
+  // Existing mode and message controls go to the selected display.
+  fire(el('tab-matrix'), 'click');
   await el('off').onclick();
   assert.strictEqual(last().url, '/api/matrix/mode');
   assert.strictEqual(last().options.headers['X-Display-Token'], undefined);
@@ -138,7 +142,7 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(last().url, '/api/matrix/message');
   assert.deepStrictEqual(body(last()), {text: 'Hello <world>'});
   assert.strictEqual(el('result').textContent, 'Message queued.');
-  el('target').value = 'wall';
+  fire(el('tab-wall'), 'click');
   override = {ok: false, status: 500, data: {error: '<script>failed</script>'}};
   await el('status').onclick();
   assert.strictEqual(el('result').textContent, 'Error: <script>failed</script>');

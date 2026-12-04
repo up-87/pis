@@ -15,6 +15,9 @@
     h2 { font-size: 1.15rem; margin-top: 2rem; }
     #result { white-space: pre-wrap; }
     #preview { display: block; width: 256px; max-width: 100%; aspect-ratio: 2 / 1; image-rendering: pixelated; background: #000; margin-top: .6rem; }
+    .tabs { display: flex; margin-top: 1rem; border-bottom: 2px solid #ccc; }
+    .tabs button { flex: 1; margin: 0 0 -2px; padding: .7rem; border: none; border-bottom: 3px solid transparent; background: none; cursor: pointer; font-weight: 600; color: #666; }
+    .tabs button[aria-selected="true"] { color: inherit; border-bottom-color: #2a7; }
     .row { display: flex; gap: .4rem; flex-wrap: wrap; align-items: center; }
     .brightness-row { flex-wrap: nowrap; }
     .brightness-row input[type=range] { flex: 1; min-width: 0; }
@@ -33,8 +36,10 @@
 <body>
   <h1>Display control</h1>
   <p>Home network only. Anyone who can reach this page can control the displays.</p>
-  <label for="target">Display</label>
-  <select id="target"><option value="wall">Wall</option><option value="matrix">Matrix</option></select>
+  <div class="tabs" role="tablist" aria-label="Display">
+    <button id="tab-wall" type="button" role="tab" aria-selected="true">Wall</button>
+    <button id="tab-matrix" type="button" role="tab" aria-selected="false">Matrix</button>
+  </div>
   <p><button id="status" type="button">Check mode</button><button id="on" type="button">Turn on</button><button id="off" type="button">Turn off</button></p>
   <form id="message-form">
     <label for="message">One-time message</label>
@@ -99,7 +104,7 @@
       } catch (error) { result.textContent = 'Error: ' + error.message; }
     }
     function control(action, body) {
-      return send('/api/' + $('target').value + '/' + action, body, data => {
+      return send('/api/' + display + '/' + action, body, data => {
         if (data.brightness !== undefined) showBrightness(data.brightness);
         return data.queued ? 'Message queued.' : 'Normal mode is ' + (data.enabled ? 'on.' : 'off.');
       });
@@ -111,11 +116,15 @@
       event.preventDefault();
       control('message', {text: $('message').value});
     };
-    $('target').onchange = () => {
-      const wall = $('target').value === 'wall';
-      $('picture-section').hidden = !wall;
-      $('brightness-section').hidden = !wall;
-    };
+    let display = 'wall';
+    function selectDisplay(next) {
+      display = next;
+      for (const name of ['wall', 'matrix']) $('tab-' + name).setAttribute('aria-selected', String(name === next));
+      $('picture-section').hidden = next !== 'wall';
+      $('brightness-section').hidden = next !== 'wall';
+    }
+    $('tab-wall').onclick = () => selectDisplay('wall');
+    $('tab-matrix').onclick = () => selectDisplay('matrix');
     function showBrightness(value) {
       $('brightness').value = String(value);
       $('brightness-number').value = String(value);
@@ -167,7 +176,7 @@
     });
     setPicked(null);
     $('gallery').hidden = true;
-    $('target').onchange();
+    selectDisplay('wall');
     $('picture-file').onchange = async () => {
       const file = $('picture-file').files[0];
       if (!file) return;
