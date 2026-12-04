@@ -6,6 +6,7 @@ const vm = require('vm');
 const html = fs.readFileSync(path.join(__dirname, '../wall-display/scripts/led/control.html'), 'utf8');
 assert.ok(!/type=["']password["']/i.test(html));
 assert.ok(/<script src="\/image-crop\.js"><\/script>/.test(html));
+assert.ok(/<script src="\/video-encode\.js"><\/script>/.test(html));
 assert.ok(!/innerHTML/.test(html));
 assert.ok(!/id="rotate"/.test(html), 'rotate lives in the crop toolbar now');
 // `label { display: block }` would otherwise override the hidden attribute.
@@ -67,14 +68,27 @@ const ImageCrop = {
 };
 
 const ids = ['a'.repeat(16), 'b'.repeat(16)];
+const clipId = 'c'.repeat(16);
 const pixels = Buffer.alloc(PICTURE_BYTES, 7).toString('base64');
 const requests = [];
 let override = null;
+let statusVideo = null, statusError = null;
 function route(url, options) {
   if (override) return override;
   const method = options.method;
-  if (url === '/api/wall/status') return {ok: true, status: 200, data: {enabled: true, brightness: 33}};
-  if (url === '/api/wall/gallery') return {ok: true, status: 200, data: {pictures: ids}};
+  if (url === '/api/wall/status') {
+    return {ok: true, status: 200, data: {enabled: true, brightness: 33, video: statusVideo, videoError: statusError}};
+  }
+  if (url === '/api/wall/gallery') {
+    return {ok: true, status: 200, data: {pictures: ids, items: [
+      {id: ids[0], type: 'picture'}, {id: ids[1], type: 'picture'}, {id: clipId, type: 'clip'}]}};
+  }
+  if (url === '/api/wall/video') {
+    const sent = JSON.parse(options.body);
+    if (sent.youtube !== undefined) return {ok: true, status: 202, data: {video: 'starting'}};
+    return {ok: true, status: 200, data: {video: 'playing', loop: sent.loop, saved: sent.save ? clipId : null}};
+  }
+  if (url === '/api/wall/video/stop') return {ok: true, status: 200, data: {video: null}};
   if (url.startsWith('/api/wall/gallery/') && method === 'GET') return {ok: true, status: 200, data: {pixels}};
   if (url === '/api/wall/gallery/delete') return {ok: true, status: 200, data: {deleted: true}};
   if (url === '/api/wall/brightness') return {ok: true, status: 200, data: JSON.parse(options.body)};
@@ -85,8 +99,28 @@ function route(url, options) {
   if (url.endsWith('/message')) return {ok: true, status: 202, data: {queued: true}};
   return {ok: true, status: 200, data: {enabled: false}};
 }
+// Stub converter: reports progress, returns a tiny Matroska blob and a thumbnail.
+let encodeSupported = true, truncated = false;
+const conversions = [], progressTexts = [], timers = [], revoked = [];
+const clipBytes = Buffer.concat([Buffer.from([0x1a, 0x45, 0xdf, 0xa3]), Buffer.alloc(2044, 5)]);
+const VideoEncode = {
+  supported: () => encodeSupported,
+  async convert(file, options) {
+    conversions.push({file, options});
+    options.onProgress(0.5);
+    progressTexts.push(el('result').textContent);
+    const data = new Uint8ClampedArray(128 * 64 * 4);
+    for (let i = 0; i < data.length; i += 4) data.set([9, 8, 7, 255], i);
+    const blob = {size: clipBytes.length, arrayBuffer: async () => clipBytes.buffer.slice(
+      clipBytes.byteOffset, clipBytes.byteOffset + clipBytes.length)};
+    return {blob, thumbnail: {data}, seconds: truncated ? 60 : 18.4, truncated};
+  }
+};
 const context = {
-  document, ImageCrop, btoa: s => Buffer.from(s, 'binary').toString('base64'),
+  document, ImageCrop, VideoEncode,
+  URL: {createObjectURL: () => 'blob:clip', revokeObjectURL: url => revoked.push(url)},
+  setTimeout: (fn, ms) => { timers.push({fn, ms}); return timers.length; },
+  btoa: s => Buffer.from(s, 'binary').toString('base64'),
   atob: s => Buffer.from(s, 'base64').toString('binary'),
   fetch: async (url, options) => {
     requests.push({url, options});
@@ -97,6 +131,7 @@ const context = {
 el('seconds').value = '30';
 vm.runInNewContext(script, context);
 const last = () => requests[requests.length - 1];
+const lastTo = url => requests.filter(r => r.url === url).pop();
 const body = request => JSON.parse(request.options.body);
 
 (async () => {
@@ -230,7 +265,7 @@ const body = request => JSON.parse(request.options.body);
   await flush();
   assert.strictEqual(el('gallery').hidden, false);
   const grid = el('gallery-grid');
-  assert.strictEqual(grid.children.length, 2);
+  assert.strictEqual(grid.children.length, 3);
   assert.ok(requests.some(r => r.url === '/api/wall/gallery/' + ids[1]));
   const firstDrawn = drawn[drawn.length - 1].data;
   assert.deepStrictEqual([...firstDrawn.subarray(0, 4)], [7, 7, 7, 255]);
@@ -265,7 +300,8 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(last().url, '/api/wall/gallery/delete');
   assert.deepStrictEqual(body(last()), {id: ids[0]});
   assert.strictEqual(el('delete-dialog').open, false);
-  assert.strictEqual(grid.children.length, 1);
+  assert.strictEqual(grid.children.length, 2);
+  assert.strictEqual(el('result').textContent, 'Picture deleted.');
   // Deleting the selected picture falls back to the cropped upload, still sendable.
   assert.strictEqual(el('crop-area').hidden, false);
   assert.strictEqual(el('show-picture').disabled, false);
@@ -273,5 +309,129 @@ const body = request => JSON.parse(request.options.body);
   // Choosing a new file returns to upload mode.
   await fire(el('picture-file'), 'change');
   assert.strictEqual(el('save-row').hidden, false);
+
+  // Video section follows the Wall tab; nothing to play yet.
+  fire(el('tab-matrix'), 'click');
+  assert.strictEqual(el('video-section').hidden, true);
+  fire(el('tab-wall'), 'click');
+  assert.strictEqual(el('video-section').hidden, false);
+  assert.strictEqual(el('video-controls').hidden, true);
+  assert.strictEqual(el('play-video').disabled, true);
+
+  // Without WebCodecs the page says so and converts nothing.
+  encodeSupported = false;
+  el('video-file').files = [{name: 'clip.mp4'}];
+  await fire(el('video-file'), 'change');
+  await flush();
+  assert.strictEqual(el('result').textContent, "This browser can't convert videos.");
+  assert.strictEqual(conversions.length, 0);
+  assert.strictEqual(el('play-video').disabled, true);
+  encodeSupported = true;
+
+  // Converting shows progress, then a preview and the clip size.
+  el('video-file').value = 'C:\fakepath\clip.mp4';
+  await fire(el('video-file'), 'change');
+  await flush();
+  assert.strictEqual(el('video-file').value, '');
+  assert.deepStrictEqual(conversions[0].options.width, 128);
+  assert.deepStrictEqual([conversions[0].options.height, conversions[0].options.maxSeconds,
+                          conversions[0].options.maxFps], [64, 60, 30]);
+  assert.deepStrictEqual(progressTexts, ['Converting… 50 %']);
+  assert.strictEqual(el('result').textContent, 'Clip ready (18 s, 2 KB).');
+  assert.strictEqual(el('video-controls').hidden, false);
+  assert.strictEqual(el('video-save-row').hidden, false);
+  assert.strictEqual(el('video-preview').src, 'blob:clip');
+  assert.strictEqual(el('play-video').disabled, false);
+
+  // Sending an uploaded clip: Matroska bytes, RGB thumbnail, loop and save flags.
+  el('video-loop').checked = true;
+  el('video-save').checked = true;
+  await fire(el('play-video'), 'click');
+  await flush();
+  // Saving reloads the open gallery, so look for the video request itself.
+  const videoIndex = requests.indexOf(lastTo('/api/wall/video'));
+  assert.ok(requests.slice(videoIndex).some(r => r.url === '/api/wall/gallery'), 'gallery reloaded after save');
+  const clipSent = body(requests[videoIndex]);
+  assert.deepStrictEqual(Object.keys(clipSent).sort(), ['clip', 'loop', 'save', 'thumb']);
+  assert.deepStrictEqual(Buffer.from(clipSent.clip, 'base64'), clipBytes);
+  const thumb = Buffer.from(clipSent.thumb, 'base64');
+  assert.strictEqual(thumb.length, PICTURE_BYTES);
+  assert.deepStrictEqual([...thumb.subarray(0, 6)], [9, 8, 7, 9, 8, 7]);
+  assert.deepStrictEqual([clipSent.loop, clipSent.save], [true, true]);
+  assert.strictEqual(el('result').textContent, 'Video playing (loops until the next control). Saved to gallery.');
+  el('video-loop').checked = false;
+  el('video-save').checked = false;
+  await fire(el('play-video'), 'click');
+  await flush();
+  assert.deepStrictEqual([body(last()).loop, body(last()).save], [false, false]);
+  assert.strictEqual(el('result').textContent, 'Video playing once.');
+
+  // A long source is cut to the first 60 s, and the page says so.
+  truncated = true;
+  await fire(el('video-file'), 'change');
+  await flush();
+  assert.strictEqual(el('result').textContent, 'Clip ready (60 s, 2 KB). Only the first 60 s were converted.');
+  assert.deepStrictEqual(revoked, ['blob:clip'], 'previous preview URL is released');
+  truncated = false;
+
+  // YouTube: starting, then the status poll reports playing or an error.
+  el('youtube-url').value = ' https://youtu.be/dQw4w9WgXcQ ';
+  await fire(el('play-youtube'), 'click');
+  await flush();
+  assert.deepStrictEqual(body(last()), {youtube: 'https://youtu.be/dQw4w9WgXcQ', loop: false});
+  assert.strictEqual(el('result').textContent, 'Starting YouTube video…');
+  assert.strictEqual(timers.length, 1);
+  assert.strictEqual(timers[0].ms, 2000);
+  statusVideo = {state: 'starting', loop: false, source: 'youtube'};
+  timers.shift().fn();
+  await flush();
+  assert.strictEqual(el('result').textContent, 'Starting YouTube video…');
+  statusVideo = {state: 'playing', loop: false, source: 'youtube'};
+  timers.shift().fn();
+  await flush();
+  assert.strictEqual(el('result').textContent, 'Video playing once.');
+  assert.strictEqual(timers.length, 0, 'polling stops once playing');
+  el('video-loop').checked = true;
+  await fire(el('play-youtube'), 'click');
+  await flush();
+  statusVideo = null;
+  statusError = 'YouTube link could not be played';
+  timers.shift().fn();
+  await flush();
+  assert.strictEqual(el('result').textContent, 'Error: YouTube link could not be played');
+  assert.strictEqual(timers.length, 0);
+  statusError = null;
+  el('video-loop').checked = false;
+  const beforeEmpty = requests.length;
+  el('youtube-url').value = '  ';
+  await fire(el('play-youtube'), 'click');
+  assert.strictEqual(requests.length, beforeEmpty);
+  assert.ok(el('result').textContent.startsWith('Error:'));
+
+  // Stop video.
+  await fire(el('stop-video'), 'click');
+  assert.strictEqual(last().url, '/api/wall/video/stop');
+  assert.deepStrictEqual(body(last()), {});
+  assert.strictEqual(el('result').textContent, 'Video stopped.');
+
+  // Gallery clip tiles carry a ▶ badge; picking one plays it from the gallery.
+  const clipTile = grid.children.find(child => child.className.includes('clip'));
+  assert.ok(clipTile.children.some(child => child.textContent === '▶'));
+  fire(clipTile, 'click');
+  assert.strictEqual(el('video-save-row').hidden, true);
+  assert.strictEqual(el('play-video').disabled, false);
+  el('video-loop').checked = true;
+  await fire(el('play-video'), 'click');
+  await flush();
+  assert.deepStrictEqual(body(last()), {gallery: clipId, loop: true});
+  assert.strictEqual(el('result').textContent, 'Video playing (loops until the next control).');
+
+  // Deleting the selected clip falls back to the converted upload.
+  fire(clipTile.children.find(child => child.tagName === 'BUTTON'), 'click');
+  await fire(el('delete-confirm'), 'click');
+  assert.deepStrictEqual(body(last()), {id: clipId});
+  assert.strictEqual(el('result').textContent, 'Clip deleted.');
+  assert.strictEqual(el('video-save-row').hidden, false);
+  assert.strictEqual(el('play-video').disabled, false);
   console.log('Control page behavior: OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });

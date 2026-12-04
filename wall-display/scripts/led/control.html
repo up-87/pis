@@ -30,6 +30,8 @@
     .tile.selected { border-color: #2a7; }
     .tile canvas { display: block; width: 100%; aspect-ratio: 2 / 1; image-rendering: pixelated; background: #000; }
     .tile button { position: absolute; top: 0; right: 0; margin: 0; width: 2rem; height: 2rem; padding: 0; line-height: 1; border-radius: 50%; border: none; background: #000a; color: #fff; }
+    .tile .badge { position: absolute; left: .3rem; bottom: .2rem; color: #fff; text-shadow: 0 0 3px #000; pointer-events: none; }
+    #video-preview { display: block; width: 256px; max-width: 100%; aspect-ratio: 2 / 1; image-rendering: pixelated; background: #000; margin-top: .6rem; }
     dialog { border: 1px solid #888; border-radius: 6px; }
   </style>
 </head>
@@ -70,12 +72,28 @@
       <button id="show-picture" type="button" disabled>Show on wall</button>
     </div>
   </section>
+  <section id="video-section">
+    <h2>Video</h2>
+    <div class="row">
+      <label class="file-button">Choose video<input id="video-file" type="file" accept="video/*"></label>
+      <button id="stop-video" type="button">Stop video</button>
+    </div>
+    <div id="video-controls" hidden>
+      <video id="video-preview" muted loop playsinline autoplay aria-label="Converted clip at wall size"></video>
+      <label id="video-save-row"><input id="video-save" type="checkbox">Save to gallery</label>
+    </div>
+    <label for="youtube-url">YouTube link</label>
+    <input id="youtube-url" type="url" inputmode="url" placeholder="https://youtu.be/…">
+    <label><input id="video-loop" type="checkbox">Loop until the next control</label>
+    <p class="row"><button id="play-video" type="button" disabled>Play clip on wall</button><button id="play-youtube" type="button">Play YouTube on wall</button></p>
+  </section>
   <p id="result" role="status" aria-live="polite"></p>
   <dialog id="delete-dialog">
-    <p>Delete this picture?</p>
+    <p>Delete this from the gallery?</p>
     <button id="delete-cancel" type="button">Cancel</button><button id="delete-confirm" type="button">Delete</button>
   </dialog>
   <script src="/image-crop.js"></script>
+  <script src="/video-encode.js"></script>
   <script>
     const $ = id => document.getElementById(id);
     const result = $('result');
@@ -121,6 +139,7 @@
       display = next;
       for (const name of ['wall', 'matrix']) $('tab-' + name).setAttribute('aria-selected', String(name === next));
       $('picture-section').hidden = next !== 'wall';
+      $('video-section').hidden = next !== 'wall';
       $('brightness-section').hidden = next !== 'wall';
     }
     $('tab-wall').onclick = () => selectDisplay('wall');
@@ -151,6 +170,8 @@
 
     // Picture: either a new upload (cropped here) or a saved gallery picture.
     let picked = null;  // {kind: 'upload'} or {kind: 'gallery', id, canvas, tile}
+    let clip = null;    // {kind: 'upload', blob, thumbnail} or {kind: 'gallery', id, tile}
+    let uploadedClip = null;
     const preview = $('preview').getContext('2d');
     function drawPreview(canvas) {
       preview.clearRect(0, 0, WIDTH, HEIGHT);
@@ -161,6 +182,7 @@
     }
     function setPicked(next) {
       if (picked && picked.tile) picked.tile.classList.remove('selected');
+      if (next && next.tile && clip && clip.tile) setClip(uploadedClip);
       picked = next;
       if (picked && picked.tile) picked.tile.classList.add('selected');
       const gallery = picked !== null && picked.kind === 'gallery';
@@ -188,15 +210,20 @@
     };
     $('keep').onchange = () => { $('seconds').disabled = $('keep').checked; };
 
-    function toBase64(canvas) {
-      const rgba = canvas.getContext('2d').getImageData(0, 0, WIDTH, HEIGHT).data;
+    function bytesToBase64(bytes) {
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+      return btoa(binary);
+    }
+    function rgbBase64(rgba) {
       const rgb = new Uint8Array(WIDTH * HEIGHT * 3);
       for (let i = 0, j = 0; i < rgba.length; i += 4) {
         rgb[j++] = rgba[i]; rgb[j++] = rgba[i + 1]; rgb[j++] = rgba[i + 2];
       }
-      let binary = '';
-      for (let i = 0; i < rgb.length; i += 8192) binary += String.fromCharCode.apply(null, rgb.subarray(i, i + 8192));
-      return btoa(binary);
+      return bytesToBase64(rgb);
+    }
+    function toBase64(canvas) {
+      return rgbBase64(canvas.getContext('2d').getImageData(0, 0, WIDTH, HEIGHT).data);
     }
     function drawPixels(canvas, base64) {
       const binary = atob(base64);
@@ -231,26 +258,37 @@
       });
     };
 
-    // Gallery of saved pictures, with in-page delete confirmation.
+    // Gallery of saved pictures and clips, with in-page delete confirmation.
     let pendingDelete = null;
-    function makeTile(id) {
+    function makeTile(item) {
+      const id = item.id, isClip = item.type === 'clip';
       const tile = document.createElement('div');
-      tile.className = 'tile';
+      tile.className = isClip ? 'tile clip' : 'tile';
       const canvas = document.createElement('canvas');
       canvas.width = WIDTH;
       canvas.height = HEIGHT;
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.textContent = '×';
-      remove.setAttribute('aria-label', 'Delete picture');
+      remove.setAttribute('aria-label', isClip ? 'Delete clip' : 'Delete picture');
       remove.onclick = event => {
         event.stopPropagation();
-        pendingDelete = {id, tile};
+        pendingDelete = {id, tile, isClip};
         $('delete-dialog').showModal();
       };
-      tile.onclick = () => setPicked(picked && picked.tile === tile ? uploadOrNothing()
-                                                                    : {kind: 'gallery', id, canvas, tile});
+      if (isClip) {
+        tile.onclick = () => setClip(clip && clip.tile === tile ? uploadedClip : {kind: 'gallery', id, tile});
+      } else {
+        tile.onclick = () => setPicked(picked && picked.tile === tile ? uploadOrNothing()
+                                                                      : {kind: 'gallery', id, canvas, tile});
+      }
       tile.append(canvas, remove);
+      if (isClip) {
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.textContent = '▶';
+        tile.append(badge);
+      }
       request('/api/wall/gallery/' + id).then(data => drawPixels(canvas, data.pixels),
                                                 () => tile.remove());
       return tile;
@@ -258,8 +296,8 @@
     async function loadGallery() {
       try {
         const data = await request('/api/wall/gallery');
-        $('gallery-grid').replaceChildren(...data.pictures.map(makeTile));
-        if (data.pictures.length === 0) result.textContent = 'The gallery is empty.';
+        $('gallery-grid').replaceChildren(...data.items.map(makeTile));
+        if (data.items.length === 0) result.textContent = 'The gallery is empty.';
       } catch (error) { result.textContent = 'Error: ' + error.message; }
     }
     $('gallery-open').onclick = () => {
@@ -272,11 +310,87 @@
       pendingDelete = null;
       $('delete-dialog').close();
       if (target === null) return;
-      const data = await send('/api/wall/gallery/delete', {id: target.id}, () => 'Picture deleted.');
+      const data = await send('/api/wall/gallery/delete', {id: target.id},
+                              () => target.isClip ? 'Clip deleted.' : 'Picture deleted.');
       if (!data) return;
       target.tile.remove();
       if (picked && picked.kind === 'gallery' && picked.id === target.id) setPicked(uploadOrNothing());
+      if (clip && clip.kind === 'gallery' && clip.id === target.id) setClip(uploadedClip);
     };
+
+    // Video: a clip converted here (or picked from the gallery), or a YouTube link.
+    function setClip(next) {
+      if (clip && clip.tile) clip.tile.classList.remove('selected');
+      if (next && next.tile && picked && picked.tile) setPicked(uploadOrNothing());
+      clip = next;
+      if (clip && clip.tile) clip.tile.classList.add('selected');
+      $('video-controls').hidden = clip === null;
+      $('video-save-row').hidden = clip === null || clip.kind === 'gallery';
+      $('play-video').disabled = clip === null;
+    }
+    function playing(loop) {
+      return loop ? 'Video playing (loops until the next control).' : 'Video playing once.';
+    }
+    $('video-file').onchange = async () => {
+      const file = $('video-file').files[0];
+      if (!file) return;
+      $('video-file').value = '';
+      if (!VideoEncode.supported()) {
+        result.textContent = "This browser can't convert videos.";
+        return;
+      }
+      result.textContent = 'Converting… 0 %';
+      try {
+        const converted = await VideoEncode.convert(file, {
+          width: WIDTH, height: HEIGHT, maxSeconds: 60, maxFps: 30,
+          onProgress: fraction => { result.textContent = 'Converting… ' + Math.round(fraction * 100) + ' %'; }
+        });
+        if (uploadedClip) URL.revokeObjectURL($('video-preview').src);
+        uploadedClip = {kind: 'upload', blob: converted.blob, thumbnail: converted.thumbnail};
+        $('video-preview').src = URL.createObjectURL(converted.blob);
+        setClip(uploadedClip);
+        result.textContent = 'Clip ready (' + Math.round(converted.seconds) + ' s, ' +
+          Math.max(1, Math.round(converted.blob.size / 1024)) + ' KB).' +
+          (converted.truncated ? ' Only the first 60 s were converted.' : '');
+      } catch (error) { result.textContent = 'Error: could not convert that video.'; }
+    };
+    $('play-video').onclick = async () => {
+      if (clip === null) return;
+      const loop = $('video-loop').checked;
+      if (clip.kind === 'gallery') {
+        return send('/api/wall/video', {gallery: clip.id, loop}, () => playing(loop));
+      }
+      const bytes = new Uint8Array(await clip.blob.arrayBuffer());
+      const save = $('video-save').checked;
+      return send('/api/wall/video', {clip: bytesToBase64(bytes), thumb: rgbBase64(clip.thumbnail.data), loop, save},
+                  data => {
+                    if (data.saved && !$('gallery').hidden) loadGallery();
+                    return playing(loop) + (data.saved ? ' Saved to gallery.' : '');
+                  });
+    };
+    function pollVideo(attempt) {
+      if (attempt >= 15) return;
+      setTimeout(async () => {
+        try {
+          const data = await request('/api/wall/status');
+          if (data.video && data.video.state === 'playing') result.textContent = playing(data.video.loop);
+          else if (data.videoError) result.textContent = 'Error: ' + data.videoError;
+          else if (data.video) pollVideo(attempt + 1);
+        } catch (error) { result.textContent = 'Error: ' + error.message; }
+      }, 2000);
+    }
+    $('play-youtube').onclick = async () => {
+      const link = $('youtube-url').value.trim();
+      if (!link) {
+        result.textContent = 'Error: paste a YouTube link first.';
+        return;
+      }
+      const data = await send('/api/wall/video', {youtube: link, loop: $('video-loop').checked},
+                              () => 'Starting YouTube video…');
+      if (data) pollVideo(0);
+    };
+    $('stop-video').onclick = () => send('/api/wall/video/stop', {}, () => 'Video stopped.');
+    setClip(null);
   </script>
 </body>
 </html>
