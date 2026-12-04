@@ -34,6 +34,7 @@
         "up87message.py",
         "up87message.sh",
         "up87piper.py",
+        "video-encode.js",
         "wall_control.py",
         "ytStats.py",
         "pix/FontDroidSansMono.ttf",

@@ -50,3 +50,14 @@ Both backups are on their respective Pis under `/var/backups/pis-display-deploy`
 - `matrix` was deployed from its explicit 33-file allowlist with backup `matrix-20261201T134147Z`. The cleaner completed, `Pac.py` started, the service tracks one Pac-Man process, and the user confirmed the animation. The active behavior remains Pac-Man; the environment-key clock code is not selected by the current launcher.
 - The YouTube and deployment fixture suites pass 16/16 on matrix Python 3.9.2 and 16/16 on wall Python 3.11.2. The embedded-key regression is included; its red run failed as expected before the package/helper guard was added.
 - Both displays are running the updated source under their enabled systemd services. The old `rc.local` launches remain disabled; no application files outside the allowlists were deleted.
+## 2026-12-04: wall video preparation
+
+Observed on `wall-display` over SSH with the owner's approval:
+
+- Hardware: Raspberry Pi 4 Model B Rev 1.4, 1.8 GB RAM, Debian 12 (bookworm) aarch64; kernel command line contains `isolcpus=3`; `snd_bcm2835` is blacklisted in `/etc/modprobe.d/alsa-blacklist.conf`.
+- `libavcodec-dev libavformat-dev libswscale-dev libavutil-dev` were installed with `apt` (65 new packages, nothing upgraded or removed; libavcodec 59.37, libavformat 59.27, libswscale 6.7, libavutil 57.28).
+- `/home/pi/rpi-rgb-led-matrix` (pre-built library, `utils/video-viewer.cc` identical to the vendored copy) was used to build `video-viewer`; `make video-viewer` also rebuilt that tree's `lib/` with `DEFAULT_HARDWARE=regular`. The Python binding in `/usr/local/lib/python3.11/dist-packages/rgbmatrix` links the library statically and was not affected.
+- With `regular` mapping the panel stayed dark; with `--led-gpio-mapping=adafruit-hat-pwm` the owner saw the test clip play correctly.
+- A spike in one Python process created an `RGBMatrix`, released it, ran `video-viewer`, and recreated the matrix twice; the owner saw every step on the panel.
+- The patched viewer from `wall-display/video/` was built in `/home/pi/video-viewer-src` and installed as `/home/pi/rpi-rgb-led-matrix/utils/video-viewer` (root, `0755`); the first build is kept as `video-viewer.orig`.
+- Test clip `/home/pi/videos/test-clip.gif` (128×64, 10 s) was generated with Pillow for these checks.

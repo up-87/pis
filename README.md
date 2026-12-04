@@ -60,6 +60,7 @@ deploy/
   inspection.md         Recorded Pi state and pre-migration backups (2026-12-01)
 wall-display/
   scripts/led/          Wall application (deployed to /home/pi/scripts/led)
+  video/                Patched video-viewer source, built on the Pi by hand (not deployed)
   rgb-matrix.sh         Adafruit RGB driver installer — never run by deployment
 matrix-display/
   scripts/              Matrix application (deployed to /home/pi/scripts)
@@ -89,6 +90,23 @@ commands were preserved rather than guessing from inactive scripts:
   details and checksums are recorded in `deploy/inspection.md`.
 - Both application allowlists have now been deployed; the wall passed a real
   rollback test and was returned to the updated source before the matrix update.
+
+For video (2026-12-04, done by hand, not by deployment) the wall Pi
+additionally has:
+
+- `libavcodec-dev libavformat-dev libswscale-dev libavutil-dev` (Debian
+  libav 5.1) installed with `apt`.
+- The patched `video-viewer` from `wall-display/video/` built against the
+  existing `/home/pi/rpi-rgb-led-matrix/lib` and installed as
+  `/home/pi/rpi-rgb-led-matrix/utils/video-viewer` (root, `0755`; the
+  upstream build is kept as `video-viewer.orig`). See
+  `wall-display/video/README.md` for the build command. The panel is wired
+  through an Adafruit HAT in PWM mode, so the viewer needs
+  `--led-gpio-mapping=adafruit-hat-pwm`; `ledbase.VIEWER_PANEL_FLAGS` passes it.
+- `yt-dlp` as the official standalone `yt-dlp_linux_aarch64` binary in
+  `/usr/local/bin/yt-dlp` (root, `0755`). Debian's package is too old for
+  YouTube. Update it by hand when YouTube links stop working:
+  `sudo /usr/local/bin/yt-dlp -U`.
 
 The live wall launcher is `up87.py`, not the old `up87piper.py` listener;
 TCP 5555 is not listening. The matrix runs Pac-Man, not the FIFO-controlled
@@ -237,6 +255,24 @@ For the wall only, the page can also:
 - **Set the brightness** (1–100, default 20) with the slider or the editable
   percent field next to it. It applies immediately and is
   stored with the on/off state in `/var/lib/displays/wall-mode.json`.
+- **Play video.** "Choose video" converts a clip in the browser
+  (`video-encode.js`, WebCodecs, faster than real time): the first 60 s, up
+  to 30 fps, centre-cropped to 2:1 and scaled to 128×64, written as a small
+  Matroska/WebM file (VP8, else VP9, else H.264). Browsers without WebCodecs
+  say so; there is no fallback. Alternatively paste a YouTube link. "Loop
+  until the next control" repeats the video; without it the video plays once
+  and the wall returns to what it showed before. Text messages wait until a
+  once-video ends; a message ends a looping video and then scrolls. Turning
+  the wall on or off, a picture, another video and "Stop video" end a video;
+  brightness changes (applied after the video), matrix controls and gallery
+  deletes do not. A restart never resumes a video.
+- **Save clips to the gallery** next to the pictures (tiles with ▶). Saved
+  clips are in `/var/lib/displays-video/clips/` (`root:daemon 0750`, files
+  `0640`, at most 20 clips and 40 MiB). Unsaved clips are written to RAM only
+  (`/run/displays-video/`) and deleted after playing.
+
+While a video plays, `up87.py` releases the panel and runs `video-viewer` as a
+child process, then takes the panel back. The control page stays reachable.
 
 **Security:** the page has no password: anyone who can reach it can control
 both displays. Both connections use HTTPS, but the browser will warn about the
@@ -252,6 +288,15 @@ a substitute for network isolation.
 Anyone who can reach the page can also show, view, save and delete gallery
 pictures. The wall never decodes uploaded image files: it accepts only
 base64-encoded raw 128×64 RGB pixels, checked for exact length.
+Video files are different: uploaded clips and YouTube streams are decoded by
+libav inside `video-viewer`. It starts as root only to set up the panel's GPIO
+and switches to the `daemon` user before it opens any file or URL; uploaded
+clips must start with the Matroska magic bytes and are opened with the
+Matroska demuxer forced (no content probing). YouTube links are reduced to
+their 11-character video id before anything else sees them; `yt-dlp` runs as
+`daemon` with a 30 s timeout and only ever receives
+`https://www.youtube.com/watch?v=<id>`. Anyone who can reach the page can
+make the wall fetch any public YouTube video.
 The controlled wall process disables the RGB-matrix driver's normal privilege
 drop so it can read the root-only configuration and persist mode state; its
 HTTP listener and renderer therefore run as root. A wall-process compromise
@@ -392,20 +437,27 @@ base64 of exactly 24576 bytes (128×64 RGB, row-major); `seconds` is 1–86400 o
 
 | Method and path | Body | Response |
 | --- | --- | --- |
-| `GET /api/wall/status` | — | `{"enabled": true, "brightness": 20}` |
+| `GET /api/wall/status` | — | `{"enabled": true, "brightness": 20, "video": null, "videoError": null}`; `video` is `{"state": "starting"\|"playing", "loop": bool, "source": "clip"\|"youtube"}` while one runs |
 | `POST /api/wall/brightness` | `{"brightness": 40}` (1–100) | `{"brightness": 40}` |
 | `POST /api/wall/picture` | `{"pixels": <pixels>, "seconds": 30, "save": false}` | `{"picture": true, "seconds": 30, "saved": null}` or the new gallery id; 409 when the gallery is full |
 | `POST /api/wall/picture` | `{"gallery": "<id>", "seconds": null}` | `{"picture": true, "seconds": null}`; 404 for an unknown id |
-| `GET /api/wall/gallery` | — | `{"pictures": ["<id>", …]}`, newest first |
-| `GET /api/wall/gallery/<id>` | — | `{"pixels": <pixels>}` |
-| `POST /api/wall/gallery/delete` | `{"id": "<id>"}` | `{"deleted": true}`; 404 for an unknown id |
+| `GET /api/wall/gallery` | — | `{"pictures": ["<id>", …], "items": [{"id": "<id>", "type": "picture"\|"clip"}, …]}`, newest first |
+| `GET /api/wall/gallery/<id>` | — | `{"pixels": <pixels>}` (a clip's thumbnail for clips) |
+| `POST /api/wall/gallery/delete` | `{"id": "<id>"}` | `{"deleted": true}` (picture, or clip and thumbnail); 404 for an unknown id |
+| `POST /api/wall/video` | `{"clip": <base64 Matroska>, "thumb": <pixels>, "loop": false, "save": false}` | `{"video": "playing", "loop": false, "saved": null}` or the new gallery id; 409 when the clip gallery is full |
+| `POST /api/wall/video` | `{"gallery": "<id>", "loop": true}` | `{"video": "playing", "loop": true}`; 404 for an unknown id |
+| `POST /api/wall/video` | `{"youtube": "https://youtu.be/<id>", "loop": false}` | 202 `{"video": "starting"}`; 400 if it is not a YouTube video link |
+| `POST /api/wall/video/stop` | `{}` | `{"video": null}` |
 
 Request bodies are limited to 4 KiB, except `POST /api/wall/picture`, which
-accepts up to 40 KiB; the limit is chosen from the path before the body is
-read. The page also loads `GET /image-crop.js` from the wall.
+accepts up to 40 KiB, and `POST /api/wall/video`, which accepts up to
+4.25 MiB (a clip of at most 3 MiB); the limit is chosen from the path before
+the body is read. The page also loads `GET /image-crop.js` and
+`GET /video-encode.js` from the wall.
 Test pictures, gallery, brightness and text over a picture physically on the
-wall after deployment. Test mode switching and message scrolling
-physically on both displays after deployment.
+wall after deployment, and video: a clip once and looping, a gallery clip, a
+YouTube link, a message during a video, and "Stop video". Test mode switching
+and message scrolling physically on both displays after deployment.
 
 ## Configure the YouTube API key
 
@@ -468,6 +520,7 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 | --- | --- |
 | `test_pi_deploy.py` | Deploy helper: archive validation, backup, rollback, locking, disk checks |
 | `test_wall_control.py` | Wall state, brightness, pictures, gallery, queue, HTTPS server and endpoints, host/origin checks, matrix forwarding, display loop |
+| `test_wall_video.py` | Clip storage and caps, YouTube link parsing and `yt-dlp` call, video state and message rules, video endpoints, panel hand-over to `video-viewer` |
 | `test_matrix_control.py` | Matrix state, queue, HTTPS server, token and peer checks |
 | `test_display_regressions.py` | Date/text rendering, privilege drop, worker exit and interrupt handling |
 | `test_youtube_api_key.py` | Environment-based YouTube key handling |
@@ -478,7 +531,12 @@ checked locally without starting a display:
 ```powershell
 node .\tests\test_control_page.js
 node .\tests\test_image_crop.js
+node .\tests\test_video_encode.js
 ```
+
+The browser conversion itself (`VideoEncode.convert`) needs WebCodecs and is
+checked by hand in a browser; Node covers its crop geometry and the
+Matroska writer.
 
 ## Further documentation
 

@@ -308,7 +308,7 @@ function New-TestPackage {
             [System.IO.Compression.ZipArchiveMode]::Create,
             $false
         )
-        foreach ($relativePath in @('deploy/pi_deploy.py', 'deploy/file-lists.json', 'tests/test_pi_deploy.py', 'tests/test_youtube_api_key.py', 'tests/test_display_regressions.py', 'tests/test_matrix_control.py', 'tests/test_wall_control.py')) {
+        foreach ($relativePath in @('deploy/pi_deploy.py', 'deploy/file-lists.json', 'tests/test_pi_deploy.py', 'tests/test_youtube_api_key.py', 'tests/test_display_regressions.py', 'tests/test_matrix_control.py', 'tests/test_wall_control.py', 'tests/test_wall_video.py')) {
             $sourcePath = Join-Path $script:RepositoryRoot $relativePath
             $sourceFile = Get-Item -LiteralPath $sourcePath -Force -ErrorAction Stop
             if ($sourceFile.PSIsContainer -or ($sourceFile.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
