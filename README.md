@@ -295,7 +295,8 @@ For the wall only, the page can also:
   deletes it after an in-page confirmation. Saving to a full gallery is refused
   and nothing is shown. Deploy and rollback never touch the gallery.
 - **Set the brightness** (1–100, default 20) with the slider or the editable
-  percent field next to it. It applies immediately and is
+  percent field next to it, above the Message/Picture/Video tabs. It applies
+  immediately and is
   stored with the on/off state in `/var/lib/displays/wall-mode.json`.
 - **Play video.** "Choose video" converts a clip in the browser
   (`video-encode.js`, WebCodecs, faster than real time): the first 60 s, up

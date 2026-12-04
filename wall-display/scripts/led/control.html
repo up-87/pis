@@ -52,6 +52,13 @@
     <button id="reset" type="button">Reset</button>
   </div>
   <p id="result" role="status" aria-live="polite"></p>
+  <section id="brightness-section">
+    <label for="brightness">Wall brightness</label>
+    <div class="row brightness-row">
+      <input id="brightness" type="range" min="1" max="100" step="1" value="20">
+      <input id="brightness-number" type="number" min="1" max="100" step="1" value="20" inputmode="numeric" aria-label="Wall brightness in percent"><span>%</span>
+    </div>
+  </section>
   <div id="content-tabs" class="tabs" role="tablist" aria-label="Content">
     <button id="content-tab-message" type="button" role="tab" aria-selected="true" aria-controls="message-section">Message</button>
     <button id="content-tab-picture" type="button" role="tab" aria-selected="false" aria-controls="picture-section">Picture</button>
@@ -71,13 +78,6 @@
       <button type="submit">Send message</button>
       <button id="stop-text" type="button">Stop text</button>
     </form>
-    <section id="brightness-section">
-      <label for="brightness">Wall brightness</label>
-      <div class="row brightness-row">
-        <input id="brightness" type="range" min="1" max="100" step="1" value="20">
-        <input id="brightness-number" type="number" min="1" max="100" step="1" value="20" inputmode="numeric" aria-label="Wall brightness in percent"><span>%</span>
-      </div>
-    </section>
   </section>
   <section id="picture-section" role="tabpanel" aria-labelledby="content-tab-picture" hidden>
     <h2>Picture</h2>
