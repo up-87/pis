@@ -9,12 +9,20 @@ import ssl
 import stat
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 
 MAX_BODY = 4096
+PICTURE_BYTES = 128 * 64 * 3
+DEFAULT_BRIGHTNESS = 20
+MAX_PICTURE_SECONDS = 86400
+
+
+def _valid_brightness(value):
+    return type(value) is int and 1 <= value <= 100
 
 
 class WallControl:
@@ -28,7 +36,26 @@ class WallControl:
             state = {"enabled": True}
         if not isinstance(state, dict) or type(state.get("enabled")) is not bool:
             raise ValueError("invalid display mode state")
+        brightness = state.get("brightness", DEFAULT_BRIGHTNESS)
+        if not _valid_brightness(brightness):
+            raise ValueError("invalid display brightness state")
         self.enabled = state["enabled"]
+        self.brightness = brightness
+        self.picture = None
+        self.picture_deadline = None
+
+    def _write_state(self, enabled, brightness):
+        self.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".mode-", dir=str(self.state_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump({"enabled": enabled, "brightness": brightness}, file)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(name, self.state_path)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
 
     def get_enabled(self):
         with self.lock:
@@ -38,18 +65,38 @@ class WallControl:
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         with self.lock:
-            self.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd, name = tempfile.mkstemp(prefix=".mode-", dir=str(self.state_path.parent))
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as file:
-                    json.dump({"enabled": enabled}, file)
-                    file.flush()
-                    os.fsync(file.fileno())
-                os.replace(name, self.state_path)
-            finally:
-                if os.path.exists(name):
-                    os.unlink(name)
+            self._write_state(enabled, self.brightness)
             self.enabled = enabled
+            self.picture = None
+            self.picture_deadline = None
+
+    def get_brightness(self):
+        with self.lock:
+            return self.brightness
+
+    def set_brightness(self, brightness):
+        if not _valid_brightness(brightness):
+            raise ValueError("brightness must be an integer from 1 to 100")
+        with self.lock:
+            self._write_state(self.enabled, brightness)
+            self.brightness = brightness
+
+    def show_picture(self, pixels, seconds):
+        if type(pixels) is not bytes or len(pixels) != PICTURE_BYTES:
+            raise ValueError("picture must be 128x64 RGB bytes")
+        if seconds is not None and (type(seconds) is not int
+                                    or not 1 <= seconds <= MAX_PICTURE_SECONDS):
+            raise ValueError("seconds must be an integer from 1 to 86400 or null")
+        with self.lock:
+            self.picture = pixels
+            self.picture_deadline = None if seconds is None else time.monotonic() + seconds
+
+    def current_picture(self):
+        with self.lock:
+            if self.picture_deadline is not None and time.monotonic() >= self.picture_deadline:
+                self.picture = None
+                self.picture_deadline = None
+            return self.picture
 
     def enqueue(self, text):
         if (not isinstance(text, str) or not text.strip() or len(text) > 200

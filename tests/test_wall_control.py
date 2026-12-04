@@ -208,6 +208,61 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         done.set()
         thread.join(timeout=1)
 
+    def test_old_state_file_defaults_brightness_to_20(self):
+        path = self.root / "old.json"
+        path.write_text('{"enabled": false}', encoding="utf-8")
+        control = self.wall.WallControl(path)
+        self.assertEqual((control.get_enabled(), control.get_brightness()), (False, 20))
+
+    def test_brightness_validates_and_persists(self):
+        for bad in (0, 101, True, 20.0, "20", None):
+            with self.assertRaises(ValueError):
+                self.control.set_brightness(bad)
+        self.control.set_brightness(55)
+        again = self.wall.WallControl(self.root / "wall-state.json")
+        self.assertEqual(again.get_brightness(), 55)
+        self.assertTrue(again.get_enabled())
+        self.control.set_enabled(False)
+        self.assertEqual(self.wall.WallControl(self.root / "wall-state.json").get_brightness(), 55)
+
+    def test_invalid_brightness_in_state_file_is_rejected(self):
+        path = self.root / "bad.json"
+        for state in ('{"enabled": true, "brightness": 0}', '{"enabled": true, "brightness": true}'):
+            path.write_text(state, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                self.wall.WallControl(path)
+
+    def test_picture_validation(self):
+        good = bytes(self.wall.PICTURE_BYTES)
+        for pixels, seconds in ((good[:-1], 5), (bytearray(good), 5), ("x" * 24576, 5),
+                                (good, 0), (good, 86401), (good, True), (good, 1.5)):
+            with self.assertRaises(ValueError):
+                self.control.show_picture(pixels, seconds)
+        self.assertIsNone(self.control.current_picture())
+
+    def test_picture_expires_on_monotonic_deadline(self):
+        pixels = bytes(self.wall.PICTURE_BYTES)
+        with patch.object(self.wall.time, "monotonic", return_value=100.0):
+            self.control.show_picture(pixels, 30)
+        with patch.object(self.wall.time, "monotonic", return_value=129.9):
+            self.assertIs(self.control.current_picture(), pixels)
+        with patch.object(self.wall.time, "monotonic", return_value=130.0):
+            self.assertIsNone(self.control.current_picture())
+
+    def test_kept_picture_ends_on_mode_change_but_not_message_or_brightness(self):
+        pixels = bytes(self.wall.PICTURE_BYTES)
+        self.control.show_picture(pixels, None)
+        self.control.enqueue("hi")
+        self.control.set_brightness(40)
+        self.assertIs(self.control.current_picture(), pixels)
+        self.control.set_enabled(True)
+        self.assertIsNone(self.control.current_picture())
+
+    def test_unsaved_picture_writes_nothing(self):
+        before = sorted(p.name for p in self.root.rglob("*"))
+        self.control.show_picture(bytes(self.wall.PICTURE_BYTES), None)
+        self.assertEqual(sorted(p.name for p in self.root.rglob("*")), before)
+
     def test_literal_messages_queue_and_full_response(self):
         server = self.start_wall()
         for invalid in ("", "bad\nline", "\ud800", "\u0085"):
