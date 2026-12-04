@@ -1,3 +1,4 @@
+import base64
 import http.client
 import ipaddress
 import json
@@ -17,6 +18,7 @@ from urllib.parse import urlsplit
 
 
 MAX_BODY = 4096
+MAX_PICTURE_BODY = 40960
 PICTURE_BYTES = 128 * 64 * 3
 DEFAULT_BRIGHTNESS = 20
 MAX_PICTURE_SECONDS = 86400
@@ -27,6 +29,14 @@ GALLERY_LIMIT = 50
 
 class GalleryFull(Exception):
     pass
+
+
+def check_picture(pixels, seconds):
+    if type(pixels) is not bytes or len(pixels) != PICTURE_BYTES:
+        raise ValueError("picture must be 128x64 RGB bytes")
+    if seconds is not None and (type(seconds) is not int
+                                or not 1 <= seconds <= MAX_PICTURE_SECONDS):
+        raise ValueError("seconds must be an integer from 1 to 86400 or null")
 
 
 def _valid_brightness(value):
@@ -92,11 +102,7 @@ class WallControl:
             self.brightness = brightness
 
     def show_picture(self, pixels, seconds):
-        if type(pixels) is not bytes or len(pixels) != PICTURE_BYTES:
-            raise ValueError("picture must be 128x64 RGB bytes")
-        if seconds is not None and (type(seconds) is not int
-                                    or not 1 <= seconds <= MAX_PICTURE_SECONDS):
-            raise ValueError("seconds must be an integer from 1 to 86400 or null")
+        check_picture(pixels, seconds)
         with self.lock:
             self.picture = pixels
             self.picture_deadline = None if seconds is None else time.monotonic() + seconds
@@ -337,8 +343,21 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/":
             page = Path(__file__).with_name("control.html").read_bytes()
             self._send(200, page, "text/html; charset=utf-8")
+        elif self.path == "/image-crop.js":
+            script = Path(__file__).with_name("image-crop.js").read_bytes()
+            self._send(200, script, "text/javascript; charset=utf-8")
         elif self.path == "/api/wall/status":
-            self._reply(200, {"enabled": self.server.control.get_enabled()})
+            control = self.server.control
+            self._reply(200, {"enabled": control.get_enabled(), "brightness": control.get_brightness()})
+        elif self.path == "/api/wall/gallery":
+            self._reply(200, {"pictures": self.server.control.gallery_list()})
+        elif re.fullmatch(r"/api/wall/gallery/[0-9a-f]{16}", self.path):
+            try:
+                pixels = self.server.control.gallery_load(self.path.rsplit("/", 1)[1])
+            except KeyError:
+                self._reply(404, {"error": "not found"})
+                return
+            self._reply(200, {"pixels": base64.b64encode(pixels).decode("ascii")})
         elif self.path == "/api/matrix/status":
             self._forward("GET", "status")
         else:
@@ -347,21 +366,26 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._valid_host_and_origin():
             return
+        paths = {"/api/wall/mode": ("wall", "mode"), "/api/wall/message": ("wall", "message"),
+                 "/api/wall/picture": ("wall", "picture"), "/api/wall/brightness": ("wall", "brightness"),
+                 "/api/wall/gallery/delete": ("wall", "gallery_delete"),
+                 "/api/matrix/mode": ("matrix", "mode"), "/api/matrix/message": ("matrix", "message")}
+        if self.path not in paths:
+            self._reply(404, {"error": "not found"})
+            return
+        target, action = paths[self.path]
         try:
             if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
                 raise ValueError("content type")
             length = int(self.headers.get("Content-Length", ""))
             if length < 0:
                 raise ValueError("content length")
-            if length > MAX_BODY:
+            if length > (MAX_PICTURE_BODY if action == "picture" else MAX_BODY):
                 self._reply(413, {"error": "request too large"})
                 return
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("invalid body")
-            paths = {"/api/wall/mode": ("wall", "mode"), "/api/wall/message": ("wall", "message"),
-                     "/api/matrix/mode": ("matrix", "mode"), "/api/matrix/message": ("matrix", "message")}
-            target, action = paths[self.path]
             if action == "mode" and (set(body) != {"enabled"} or type(body["enabled"]) is not bool):
                 raise ValueError("invalid mode")
             if action == "message" and set(body) != {"text"}:
@@ -371,16 +395,62 @@ class _Handler(BaseHTTPRequestHandler):
             elif action == "mode":
                 self.server.control.set_enabled(body["enabled"])
                 self._reply(200, {"enabled": self.server.control.get_enabled()})
-            elif self.server.control.enqueue(body["text"]):
-                self._reply(202, {"queued": True})
+            elif action == "message":
+                if self.server.control.enqueue(body["text"]):
+                    self._reply(202, {"queued": True})
+                else:
+                    self._reply(429, {"error": "message queue full"})
+            elif action == "brightness":
+                if set(body) != {"brightness"}:
+                    raise ValueError("invalid brightness")
+                self.server.control.set_brightness(body["brightness"])
+                self._reply(200, {"brightness": self.server.control.get_brightness()})
+            elif action == "picture":
+                self._post_picture(body)
             else:
-                self._reply(429, {"error": "message queue full"})
+                if set(body) != {"id"}:
+                    raise ValueError("invalid delete")
+                try:
+                    self.server.control.gallery_delete(body["id"])
+                except KeyError:
+                    self._reply(404, {"error": "not found"})
+                    return
+                self._reply(200, {"deleted": True})
         except (ValueError, UnicodeError, KeyError):
             self._reply(400, {"error": "invalid request"})
         except socket.timeout:
             self._reply(408, {"error": "request timed out"})
         except OSError:
-            self._reply(500, {"error": "unable to save mode"})
+            self._reply(500, {"error": "unable to save"})
+
+    def _post_picture(self, body):
+        control = self.server.control
+        seconds = body.get("seconds")
+        if set(body) == {"pixels", "seconds", "save"}:
+            if not isinstance(body["pixels"], str) or type(body["save"]) is not bool:
+                raise ValueError("invalid picture")
+            pixels = base64.b64decode(body["pixels"].encode("ascii"), validate=True)
+            check_picture(pixels, seconds)
+            saved = None
+            if body["save"]:
+                try:
+                    saved = control.gallery_save(pixels)
+                except GalleryFull:
+                    self._reply(409, {"error": "gallery full"})
+                    return
+            control.show_picture(pixels, seconds)
+            self._reply(200, {"picture": True, "seconds": seconds, "saved": saved})
+        elif set(body) == {"gallery", "seconds"}:
+            check_picture(bytes(PICTURE_BYTES), seconds)
+            try:
+                pixels = control.gallery_load(body["gallery"])
+            except KeyError:
+                self._reply(404, {"error": "not found"})
+                return
+            control.show_picture(pixels, seconds)
+            self._reply(200, {"picture": True, "seconds": seconds})
+        else:
+            raise ValueError("invalid picture")
 
 
 def start_server(control, config_path):

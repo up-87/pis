@@ -1,3 +1,4 @@
+import base64
 import http.client
 import importlib.util
 import inspect
@@ -22,6 +23,7 @@ from test_display_regressions import FakeImage, _fake_pil
 ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT / "wall-display/scripts/led/wall_control.py"
 TOKEN = "b" * 40
+PIX = base64.b64encode(bytes(24576)).decode()
 
 
 class WallControlTests(TLSFixture, unittest.TestCase):
@@ -309,6 +311,113 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         self.assertEqual(self.control.gallery_list(), [good])
         with self.assertRaises(KeyError):
             self.control.gallery_load("0123456789abcdef")
+
+    def test_picture_endpoint_shows_and_saves(self):
+        server = self.start_wall()
+        status, raw, _ = self.request(server, "POST", "/api/wall/picture",
+                                      {"pixels": PIX, "seconds": 30, "save": False})
+        self.assertEqual((status, json.loads(raw)), (200, {"picture": True, "seconds": 30, "saved": None}))
+        self.assertEqual(self.control.current_picture(), bytes(24576))
+        self.assertEqual(self.control.gallery_list(), [])
+        status, raw, _ = self.request(server, "POST", "/api/wall/picture",
+                                      {"pixels": PIX, "seconds": None, "save": True})
+        self.assertEqual(status, 200)
+        saved = json.loads(raw)["saved"]
+        self.assertEqual(self.control.gallery_list(), [saved])
+        status, raw, _ = self.request(server, "GET", "/api/wall/gallery")
+        self.assertEqual((status, json.loads(raw)), (200, {"pictures": [saved]}))
+        status, raw, _ = self.request(server, "GET", "/api/wall/gallery/" + saved)
+        self.assertEqual((status, json.loads(raw)), (200, {"pixels": PIX}))
+        self.control.set_enabled(True)
+        self.assertIsNone(self.control.current_picture())
+        status, raw, _ = self.request(server, "POST", "/api/wall/picture", {"gallery": saved, "seconds": 5})
+        self.assertEqual((status, json.loads(raw)), (200, {"picture": True, "seconds": 5}))
+        self.assertEqual(self.control.current_picture(), bytes(24576))
+        status, raw, _ = self.request(server, "POST", "/api/wall/gallery/delete", {"id": saved})
+        self.assertEqual((status, json.loads(raw)), (200, {"deleted": True}))
+        self.assertEqual(self.control.gallery_list(), [])
+
+    def test_picture_requests_are_validated(self):
+        server = self.start_wall()
+        short = base64.b64encode(bytes(24575)).decode()
+        for body in ({"pixels": short, "seconds": 5, "save": False},
+                     {"pixels": PIX[:-4] + "!!!!", "seconds": 5, "save": False},
+                     {"pixels": PIX + "\n", "seconds": 5, "save": False},
+                     {"pixels": PIX, "seconds": True, "save": False},
+                     {"pixels": PIX, "seconds": 0, "save": False},
+                     {"pixels": PIX, "seconds": 5},
+                     {"pixels": PIX, "seconds": 5, "save": False, "gallery": "0" * 16},
+                     {"gallery": "0" * 16, "seconds": 5, "save": False},
+                     {"pixels": PIX, "seconds": 5, "save": "yes"},
+                     {"pixels": 5, "seconds": 5, "save": False}):
+            status, _, _ = self.request(server, "POST", "/api/wall/picture", body)
+            self.assertEqual(status, 400, body)
+        self.assertIsNone(self.control.current_picture())
+
+    def test_unknown_or_malformed_gallery_ids_are_404(self):
+        server = self.start_wall()
+        for path in ("/api/wall/gallery/0123456789abcdef", "/api/wall/gallery/..%2Fwall-state.json",
+                     "/api/wall/gallery/0123456789ABCDEF", "/api/wall/gallery/0123456789abcdef/",
+                     "/api/wall/gallery/0123456789abcdef?x=1", "/api/wall/gallery/"):
+            status, _, _ = self.request(server, "GET", path)
+            self.assertEqual(status, 404, path)
+        status, _, _ = self.request(server, "POST", "/api/wall/picture",
+                                    {"gallery": "0123456789abcdef", "seconds": 5})
+        self.assertEqual(status, 404)
+        status, _, _ = self.request(server, "POST", "/api/wall/gallery/delete", {"id": "../x"})
+        self.assertEqual(status, 404)
+        status, _, _ = self.request(server, "POST", "/api/wall/gallery/delete", {"id": "0" * 16, "x": 1})
+        self.assertEqual(status, 400)
+
+    def test_full_gallery_is_409_and_shows_nothing(self):
+        server = self.start_wall()
+        for _ in range(50):
+            self.control.gallery_save(bytes(24576))
+        status, _, _ = self.request(server, "POST", "/api/wall/picture",
+                                    {"pixels": PIX, "seconds": 5, "save": True})
+        self.assertEqual(status, 409)
+        self.assertIsNone(self.control.current_picture())
+
+    def test_body_limits_are_per_path(self):
+        server = self.start_wall()
+        status, _, _ = self.request(server, "POST", "/api/wall/picture",
+                                    {"pixels": "A" * 41000, "seconds": 5, "save": False})
+        self.assertEqual(status, 413)
+        status, _, _ = self.request(server, "POST", "/api/wall/brightness",
+                                    {"brightness": 1, "x": "a" * 5000})
+        self.assertEqual(status, 413)
+        status, _, _ = self.request(server, "POST", "/api/wall/gallery/delete",
+                                    {"id": "a" * 5000})
+        self.assertEqual(status, 413)
+
+    def test_brightness_endpoint_and_status(self):
+        server = self.start_wall()
+        status, raw, _ = self.request(server, "POST", "/api/wall/brightness", {"brightness": 40})
+        self.assertEqual((status, json.loads(raw)), (200, {"brightness": 40}))
+        for bad in ({"brightness": 0}, {"brightness": True}, {"brightness": 40, "x": 1}):
+            status, _, _ = self.request(server, "POST", "/api/wall/brightness", bad)
+            self.assertEqual(status, 400, bad)
+        status, raw, _ = self.request(server, "GET", "/api/wall/status")
+        self.assertEqual(json.loads(raw), {"enabled": True, "brightness": 40})
+
+    def test_matrix_has_no_picture_gallery_or_brightness(self):
+        server = self.start_wall()
+        status, _, _ = self.request(server, "POST", "/api/matrix/picture",
+                                    {"pixels": PIX, "seconds": 5, "save": False})
+        self.assertEqual(status, 404)
+        status, _, _ = self.request(server, "POST", "/api/matrix/brightness", {"brightness": 5})
+        self.assertEqual(status, 404)
+        status, _, _ = self.request(server, "GET", "/api/matrix/gallery")
+        self.assertEqual(status, 404)
+
+    def test_crop_script_is_served_with_host_checks(self):
+        server = self.start_wall()
+        status, raw, headers = self.request(server, "GET", "/image-crop.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"ImageCrop", raw)
+        self.assertEqual(headers["Content-Type"], "text/javascript; charset=utf-8")
+        status, _, _ = self.request(server, "GET", "/image-crop.js", headers={"Host": "evil.example"})
+        self.assertEqual(status, 403)
 
     def test_literal_messages_queue_and_full_response(self):
         server = self.start_wall()
