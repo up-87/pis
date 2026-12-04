@@ -14,17 +14,25 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 MAX_BODY = 4096
 MAX_PICTURE_BODY = 40960
+MAX_VIDEO_BODY = 4456448
 PICTURE_BYTES = 128 * 64 * 3
 DEFAULT_BRIGHTNESS = 20
 MAX_PICTURE_SECONDS = 86400
 
 
 GALLERY_LIMIT = 50
+CLIP_MAX_BYTES = 3145728
+CLIP_LIMIT = 20
+CLIP_TOTAL_BYTES = 41943040
+EBML_MAGIC = b"\x1a\x45\xdf\xa3"
+YOUTUBE_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com")
+_ID = re.compile(r"[0-9a-f]{16}")
+_YOUTUBE_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 
 
 class GalleryFull(Exception):
@@ -39,15 +47,49 @@ def check_picture(pixels, seconds):
         raise ValueError("seconds must be an integer from 1 to 86400 or null")
 
 
+def check_clip(clip):
+    if (type(clip) is not bytes or len(clip) <= len(EBML_MAGIC) or len(clip) > CLIP_MAX_BYTES
+            or not clip.startswith(EBML_MAGIC)):
+        raise ValueError("clip must be a Matroska file of at most 3 MiB")
+
+
+def parse_youtube_id(url):
+    if not isinstance(url, str) or len(url) > 2048:
+        raise ValueError("not a YouTube link")
+    parts = urlsplit(url.strip())
+    if (parts.scheme != "https" or parts.username is not None or parts.password is not None
+            or parts.port is not None or parts.fragment):
+        raise ValueError("not a YouTube link")
+    if parts.hostname == "youtu.be":
+        candidate = parts.path[1:]
+    elif parts.hostname in YOUTUBE_HOSTS and parts.path == "/watch":
+        values = parse_qs(parts.query).get("v", [])
+        candidate = values[0] if len(values) == 1 else ""
+    elif parts.hostname in YOUTUBE_HOSTS and parts.path.startswith("/shorts/"):
+        candidate = parts.path[len("/shorts/"):]
+    else:
+        raise ValueError("not a YouTube link")
+    if not _YOUTUBE_ID.fullmatch(candidate):
+        raise ValueError("not a YouTube link")
+    return candidate
+
+
 def _valid_brightness(value):
     return type(value) is int and 1 <= value <= 100
 
 
 class WallControl:
-    def __init__(self, state_path, gallery_dir=None, queue_size=8):
+    def __init__(self, state_path, gallery_dir=None, queue_size=8, clip_dir=None,
+                 temp_dir=None, video_gid=None, youtube_resolver=None):
         self.state_path = Path(state_path)
         self.gallery_dir = (Path(gallery_dir) if gallery_dir is not None
                             else self.state_path.parent / "wall-gallery")
+        self.clip_dir = (Path(clip_dir) if clip_dir is not None
+                         else self.state_path.parent / "wall-clips")
+        self.temp_dir = (Path(temp_dir) if temp_dir is not None
+                         else self.state_path.parent / "wall-video-tmp")
+        self.video_gid = video_gid
+        self.youtube_resolver = youtube_resolver
         self.lock = threading.Lock()
         self.gallery_lock = threading.Lock()  # disk IO stays off the display loop's lock
         self.messages = queue.Queue(maxsize=queue_size)
@@ -120,32 +162,57 @@ class WallControl:
             raise KeyError(picture_id)
         return self.gallery_dir / (picture_id + ".rgb")
 
-    def _gallery_entries(self):
+    def _picture_entries(self):
         self.gallery_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         entries = []
         for path in self.gallery_dir.iterdir():
-            if path.suffix != ".rgb" or not re.fullmatch(r"[0-9a-f]{16}", path.stem):
+            if path.suffix != ".rgb" or not _ID.fullmatch(path.stem):
                 continue
             info = path.lstat()
             if stat.S_ISREG(info.st_mode) and info.st_size == PICTURE_BYTES:
                 entries.append((info.st_mtime, path.stem))
-        entries.sort(reverse=True)
-        return [picture_id for _, picture_id in entries]
+        return entries
+
+    def _gallery_entries(self):
+        return [picture_id for _, picture_id in sorted(self._picture_entries(), reverse=True)]
+
+    def _clip_entries(self):
+        entries = []
+        if not self.clip_dir.is_dir():
+            return entries
+        for path in self.clip_dir.iterdir():
+            if path.suffix != ".mkv" or not _ID.fullmatch(path.stem):
+                continue
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                entries.append((info.st_mtime, path.stem, info.st_size))
+        return entries
 
     def gallery_list(self):
         with self.gallery_lock:
             return self._gallery_entries()
+
+    def gallery_items(self):
+        with self.gallery_lock:
+            items = [(mtime, item_id, "picture") for mtime, item_id in self._picture_entries()]
+            items += [(mtime, item_id, "clip") for mtime, item_id, _ in self._clip_entries()]
+        items.sort(reverse=True)
+        return [{"id": item_id, "type": kind} for _, item_id, kind in items]
 
     def gallery_load(self, picture_id):
         path = self._gallery_path(picture_id)
         with self.gallery_lock:
             try:
                 info = path.lstat()
-                if not stat.S_ISREG(info.st_mode) or info.st_size != PICTURE_BYTES:
-                    raise KeyError(picture_id)
-                pixels = path.read_bytes()
             except FileNotFoundError:
+                path = self.clip_dir / (picture_id + ".rgb")
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    raise KeyError(picture_id)
+            if not stat.S_ISREG(info.st_mode) or info.st_size != PICTURE_BYTES:
                 raise KeyError(picture_id)
+            pixels = path.read_bytes()
         if len(pixels) != PICTURE_BYTES:
             raise KeyError(picture_id)
         return pixels
@@ -175,8 +242,82 @@ class WallControl:
         with self.gallery_lock:
             try:
                 path.unlink()
+                return
+            except FileNotFoundError:
+                pass
+            try:
+                (self.clip_dir / (picture_id + ".mkv")).unlink()
             except FileNotFoundError:
                 raise KeyError(picture_id)
+            try:
+                (self.clip_dir / (picture_id + ".rgb")).unlink()
+            except FileNotFoundError:
+                pass
+
+    def _group(self):
+        if self.video_gid is None:
+            import grp
+            self.video_gid = grp.getgrnam("daemon").gr_gid
+        return self.video_gid
+
+    def _video_dir(self, directory):
+        directory.mkdir(mode=0o750, parents=True, exist_ok=True)
+        os.chmod(str(directory), 0o750)
+        os.chown(str(directory), -1, self._group())
+
+    def _write_video_file(self, directory, prefix, data, final_name=None):
+        self._video_dir(directory)
+        fd, name = tempfile.mkstemp(prefix=prefix, suffix=".mkv", dir=str(directory))
+        try:
+            os.fchmod(fd, 0o640)
+            os.fchown(fd, -1, self._group())
+            with os.fdopen(fd, "wb") as file:
+                file.write(data)
+                file.flush()
+                os.fsync(file.fileno())
+            if final_name is None:
+                return Path(name)
+            os.replace(name, str(directory / final_name))
+            return directory / final_name
+        finally:
+            if final_name is not None and os.path.exists(name):
+                os.unlink(name)
+
+    def clip_save(self, clip, thumb):
+        check_clip(clip)
+        if type(thumb) is not bytes or len(thumb) != PICTURE_BYTES:
+            raise ValueError("thumbnail must be 128x64 RGB bytes")
+        with self.gallery_lock:
+            entries = self._clip_entries()
+            if (len(entries) >= CLIP_LIMIT
+                    or sum(size for _, _, size in entries) + len(clip) > CLIP_TOTAL_BYTES):
+                raise GalleryFull()
+            clip_id = secrets.token_hex(8)
+            self._write_video_file(self.clip_dir, ".clip-", thumb, clip_id + ".rgb")
+            self._write_video_file(self.clip_dir, ".clip-", clip, clip_id + ".mkv")
+            return clip_id
+
+    def clip_path(self, clip_id):
+        if not isinstance(clip_id, str) or not _ID.fullmatch(clip_id):
+            raise KeyError(clip_id)
+        path = self.clip_dir / (clip_id + ".mkv")
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise KeyError(clip_id)
+        except FileNotFoundError:
+            raise KeyError(clip_id)
+        return path
+
+    def clip_temp(self, clip):
+        check_clip(clip)
+        return self._write_video_file(self.temp_dir, "clip-", clip)
+
+    def clean_temp(self):
+        if not self.temp_dir.is_dir():
+            return
+        for path in self.temp_dir.iterdir():
+            if path.is_file() or path.is_symlink():
+                path.unlink()
 
     def enqueue(self, text):
         if (not isinstance(text, str) or not text.strip() or len(text) > 200
