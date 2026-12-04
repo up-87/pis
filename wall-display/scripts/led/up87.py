@@ -1,4 +1,7 @@
 #!/usr/bin/env python
+import gc
+import signal
+import subprocess
 import time
 import ledbase
 import queue
@@ -7,6 +10,9 @@ from drawerUP87 import DrawerUP87
 from drawerYouTube import DrawerYouTube
 from drawerClock import DrawerClock
 from decoratorText import DecoratorText
+
+VIEWER = "/home/pi/rpi-rgb-led-matrix/utils/video-viewer"
+popen = subprocess.Popen
 
 class MatrixElement:
     def __init__(self, drawer, stepCount):
@@ -58,12 +64,58 @@ class UP87Matrix(ledbase.LedBase):
             self.pictureRaw = raw
         return self.pictureImg.copy()
 
+    def viewerArgs(self, request, brightness):
+        args = [VIEWER, "-C"]
+        if request.forced_format:
+            args.append("-M" + request.forced_format)
+        if request.loop:
+            args.append("-f")
+        return args + ledbase.VIEWER_PANEL_FLAGS + ["--led-brightness=%d" % brightness, request.target]
+
+    def playVideo(self, request):
+        # video-viewer needs the panel: release ours, run it, take the panel back.
+        args = self.viewerArgs(request, self.control.get_brightness())
+        self.matrix.Clear()
+        self.matrix = None
+        gc.collect()
+        error = None
+        try:
+            child = popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, cwd="/", close_fds=True,
+                          env={"PATH": "/usr/bin:/bin"})
+        except OSError:
+            child = None
+            error = "Video player missing"
+        while child is not None and child.poll() is None:
+            if not self.__run or self.control.video_should_stop(request.token):
+                child.send_signal(signal.SIGINT)
+                try:
+                    child.wait(5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                child = None
+            else:
+                time.sleep(0.1)
+        if child is not None and child.returncode != 0:
+            error = "Video could not be played"
+        self.matrix = ledbase.createMatrix(False)
+        self.brightness = None
+        self.control.video_ended(request.token, error)
+
     def run(self):
         step = 0
         element = 0
 
         canvas = self.matrix.CreateFrameCanvas()
         while self.__run:
+            video = self.control.current_video() if self.control is not None else None
+            if video is not None:
+                canvas = None
+                self.playVideo(video)
+                canvas = self.matrix.CreateFrameCanvas()
+                continue
+
             canvas.Clear()
 
             self.applyBrightness()
@@ -100,7 +152,10 @@ class UP87Matrix(ledbase.LedBase):
 if __name__ == "__main__":
     from wall_control import WallControl, start_server
 
-    control = WallControl('/var/lib/displays/wall-mode.json')
+    control = WallControl('/var/lib/displays/wall-mode.json',
+                          clip_dir='/var/lib/displays-video/clips',
+                          temp_dir='/run/displays-video')
+    control.clean_temp()
     up87 = UP87Matrix(control)
     server = start_server(control, '/etc/displays/control.json')
     try:

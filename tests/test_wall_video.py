@@ -2,12 +2,15 @@ import base64
 import importlib.util
 import json
 import os
+import signal
 import stat
 import subprocess
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import test_wall_control as twc
 from test_matrix_control import TLSFixture
@@ -473,6 +476,188 @@ class WallVideoTests(TLSFixture, unittest.TestCase):
         self.assertEqual((status, base64.b64decode(json.loads(raw)["pixels"])), (200, THUMB))
         self.assertEqual(self.post(server, "/api/wall/gallery/delete", {"id": clip}),
                          (200, {"deleted": True}))
+
+    # --- panel hand-over in up87.py -------------------------------------
+
+    def load_rig(self, polls=(0,), wait_times_out=False):
+        rig = twc.WallControlTests._load_up87(self)
+        rig.events = []
+        rig.children = []
+        rig.fail_create = False
+        rig.matrix.Clear = lambda: rig.events.append("clear")
+        test = self
+
+        def create(drop_privileges):
+            rig.events.append(("create", drop_privileges))
+            if rig.fail_create:
+                raise RuntimeError("panel busy")
+            rig.matrix = types.SimpleNamespace(
+                CreateFrameCanvas=rig.matrix.CreateFrameCanvas, SwapOnVSync=rig.matrix.SwapOnVSync,
+                brightness=20, Clear=lambda: rig.events.append("clear"))
+            return rig.matrix
+
+        class Child:
+            def __init__(self, args, **kwargs):
+                test.assertIsNone(rig.app.matrix, "matrix must be released before the viewer starts")
+                rig.events.append("spawn")
+                self.args, self.kwargs = args, kwargs
+                self.polls = list(polls)
+                self.returncode = None
+                self.signals = []
+                self.killed = False
+                rig.children.append(self)
+
+            def poll(self):
+                value = self.polls.pop(0) if self.polls else None
+                if value is not None:
+                    self.returncode = value
+                return value
+
+            def send_signal(self, sig):
+                self.signals.append(sig)
+
+            def wait(self, timeout=None):
+                if wait_times_out and not self.killed:
+                    raise subprocess.TimeoutExpired("viewer", timeout)
+                self.returncode = -2
+                return self.returncode
+
+            def kill(self):
+                self.killed = True
+
+        rig.module.ledbase.createMatrix = create
+        rig.module.ledbase.VIEWER_PANEL_FLAGS = ["--panel-flags"]
+        rig.module.popen = Child
+        return rig
+
+    def run_app(self, rig, frames, on_frame=None):
+        rig.app = rig.module.UP87Matrix(control=self.control)
+        count = [0]
+
+        def advance(seconds):
+            count[0] += 1
+            if on_frame is not None:
+                on_frame(count[0], rig.app)
+            if count[0] >= frames:
+                rig.app.stop()
+        with patch.object(rig.module.time, "sleep", side_effect=advance):
+            rig.app.run()
+
+    def test_viewer_args_clip_loop_and_youtube(self):
+        rig = self.load_rig()
+        app = rig.module.UP87Matrix(control=self.control)
+        self.assertEqual(rig.module.VIEWER, "/home/pi/rpi-rgb-led-matrix/utils/video-viewer")
+        clip = self.wall.VideoRequest(1, "/run/displays-video/c.mkv", True, "clip", "matroska", True)
+        self.assertEqual(app.viewerArgs(clip, 35),
+                         [rig.module.VIEWER, "-C", "-Mmatroska", "-f", "--panel-flags",
+                          "--led-brightness=35", "/run/displays-video/c.mkv"])
+        tube = self.wall.VideoRequest(2, "https://media.example/v", False, "youtube", None, False)
+        self.assertEqual(app.viewerArgs(tube, 20),
+                         [rig.module.VIEWER, "-C", "--panel-flags", "--led-brightness=20",
+                          "https://media.example/v"])
+
+    def test_video_releases_matrix_before_spawn_and_recreates_after(self):
+        rig = self.load_rig(polls=(None, 0))
+        self.control.play_clip_bytes(CLIP, False)
+        target = self.control.current_video().target
+        self.run_app(rig, 4)
+        self.assertEqual(rig.events[:3], ["clear", "spawn", ("create", False)])
+        child = rig.children[0]
+        self.assertEqual(child.args[-1], target)
+        self.assertEqual(child.kwargs, {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                                        "stderr": subprocess.DEVNULL, "cwd": "/", "close_fds": True,
+                                        "env": {"PATH": "/usr/bin:/bin"}})
+        self.assertIsNone(self.control.video_status())
+        self.assertIsNone(self.control.video_error())
+        self.assertFalse(Path(target).exists())
+        self.assertGreater(len(rig.background_calls), 0)
+
+    def test_should_stop_sends_sigint_then_kill_after_timeout(self):
+        rig = self.load_rig(polls=(), wait_times_out=True)
+        self.control.play_clip_bytes(CLIP, True)
+        self.run_app(rig, 5, on_frame=lambda n, app: n == 1 and self.control.stop_video())
+        child = rig.children[0]
+        self.assertEqual(child.signals, [signal.SIGINT])
+        self.assertTrue(child.killed)
+        self.assertIn(("create", False), rig.events)
+        self.assertIsNone(self.control.video_error())
+
+    def test_viewer_nonzero_exit_reports_error_and_restores_matrix(self):
+        rig = self.load_rig(polls=(1,))
+        self.control.play_clip_bytes(CLIP, False)
+        self.run_app(rig, 3)
+        self.assertEqual(self.control.video_error(), "Video could not be played")
+        self.assertIn(("create", False), rig.events)
+        self.assertGreater(len(rig.background_calls), 0)
+
+    def test_missing_viewer_reports_error(self):
+        rig = self.load_rig()
+
+        def missing(args, **kwargs):
+            raise FileNotFoundError(args[0])
+        rig.module.popen = missing
+        self.control.play_clip_bytes(CLIP, False)
+        self.run_app(rig, 3)
+        self.assertEqual(self.control.video_error(), "Video player missing")
+        self.assertIn(("create", False), rig.events)
+
+    def test_rotation_resumes_same_element_and_step(self):
+        rig = self.load_rig(polls=(0,))
+        self.run_app(rig, 5, on_frame=lambda n, app: n == 2 and self.control.play_clip_bytes(CLIP, False))
+        # The fake viewer exits on its first poll, so the video costs no sleep tick.
+        self.assertEqual(rig.background_calls, [0, 1, 2, 3, 4])
+        self.assertEqual(len(rig.children), 1)
+        self.assertEqual(rig.events, ["clear", "spawn", ("create", False)])
+
+    def test_brightness_reapplied_after_video(self):
+        rig = self.load_rig(polls=(None, 0))
+        self.control.set_brightness(70)
+        self.control.play_clip_bytes(CLIP, False)
+        self.run_app(rig, 4)
+        self.assertIn("--led-brightness=70", rig.children[0].args)
+        self.assertEqual(rig.matrix.brightness, 70)
+
+    def test_matrix_recreate_failure_ends_thread(self):
+        rig = self.load_rig()
+        rig.fail_create = True
+        self.control.play_clip_bytes(CLIP, False)
+        with self.assertRaises(RuntimeError):
+            self.run_app(rig, 50)
+
+    def test_stop_during_video_interrupts_child(self):
+        rig = self.load_rig(polls=())
+        self.control.play_clip_bytes(CLIP, True)
+        self.run_app(rig, 1)
+        self.assertEqual(rig.children[0].signals, [signal.SIGINT])
+        self.assertEqual(rig.events[-1], ("create", False))
+
+    def test_entry_point_uses_video_paths_and_empties_temp(self):
+        calls = []
+
+        class Control:
+            def __init__(self, state_path, **kwargs):
+                calls.append(("control", state_path, kwargs))
+
+            def clean_temp(self):
+                calls.append("clean_temp")
+
+        wall_control = types.ModuleType("wall_control")
+        wall_control.WallControl = Control
+        wall_control.start_server = lambda control, path: calls.append("server") or None
+        ledbase = types.ModuleType("ledbase")
+        ledbase.LedBase = type("LedBase", (), {"__init__": lambda self, drop_privileges=True: None})
+        ledbase.start = lambda app: calls.append("start")
+        stubs = {**twc._fake_pil(), "ledbase": ledbase, "wall_control": wall_control,
+                 "decoratorText": types.SimpleNamespace(DecoratorText=object)}
+        for module_name, class_name in (("drawerUP87", "DrawerUP87"), ("drawerYouTube", "DrawerYouTube"),
+                                        ("drawerClock", "DrawerClock")):
+            stubs[module_name] = types.SimpleNamespace(**{class_name: lambda: None})
+        with patch.dict(twc.sys.modules, stubs):
+            twc.runpy.run_path(str(ROOT / "wall-display/scripts/led/up87.py"), run_name="__main__")
+        self.assertEqual(calls[0], ("control", "/var/lib/displays/wall-mode.json",
+                                    {"clip_dir": "/var/lib/displays-video/clips",
+                                     "temp_dir": "/run/displays-video"}))
+        self.assertEqual(calls[1:], ["clean_temp", "server", "start"])
 
     def test_matrix_has_no_video(self):
         server = self.start_wall()

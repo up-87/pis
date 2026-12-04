@@ -171,6 +171,20 @@ class DisplayRegressionTests(unittest.TestCase):
                 self.ledbase.LedBase(drop_privileges=False)
                 self.assertEqual(options.drop_privileges, False)
 
+    def test_viewer_panel_flags_mirror_the_driver_options(self):
+        options = types.SimpleNamespace()
+        with patch.object(self.ledbase, "RGBMatrixOptions", return_value=options):
+            with patch.object(self.ledbase, "RGBMatrix", side_effect=lambda options: ("matrix", options)):
+                matrix = self.ledbase.createMatrix(False)
+        self.assertEqual(matrix, ("matrix", options))
+        self.assertEqual((options.rows, options.cols, options.pwm_bits, options.pwm_lsb_nanoseconds,
+                          options.gpio_slowdown, options.led_rgb_sequence, options.drop_privileges),
+                         (64, 128, 11, 130, 2, "RGB", False))
+        self.assertEqual(self.ledbase.VIEWER_PANEL_FLAGS, [
+            "--led-gpio-mapping=adafruit-hat-pwm", "--led-rows=64", "--led-cols=128",
+            "--led-pwm-bits=11", "--led-pwm-lsb-nanoseconds=130", "--led-slowdown-gpio=2",
+            "--led-rgb-sequence=RGB"])
+
     def test_controlled_wall_worker_disables_driver_privilege_drop(self):
         ledbase_module = types.ModuleType("ledbase")
         ledbase_module.LedBase = self.ledbase.LedBase
