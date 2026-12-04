@@ -46,7 +46,7 @@ function fakeElement() {
   return {
     style: {}, listeners, draws, width: 0, height: 0, clientWidth: 256,
     addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
-    removeEventListener() {}, setAttribute() {}, remove() {}, setPointerCapture() {},
+    removeEventListener() {}, setAttribute() {}, remove() {}, setPointerCapture() {}, append() {},
     getBoundingClientRect: () => ({left: 0, top: 0, width: 256, height: 128}),
     getContext: () => ({clearRect() {}, translate() {}, rotate() {},
                         drawImage(...args) { draws.push(args); }})
@@ -63,7 +63,9 @@ const dispatch = (target, type, event) => (target.listeners[type] || []).forEach
   Object.assign({preventDefault() {}}, event)));
 
 (async () => {
-  const instance = crop.create({ownerDocument: doc, append() {}}, {width: 128, height: 64});
+  let changes = 0;
+  const instance = crop.create({ownerDocument: doc, append() {}},
+                               {width: 128, height: 64, onChange: () => { changes++; }});
   const frame = created[1];
   await instance.load({});
   const sy = () => { const out = instance.toCanvas(); return out.draws[0][2]; };
@@ -76,4 +78,16 @@ const dispatch = (target, type, event) => (target.listeners[type] || []).forEach
   dispatch(frame, 'pointermove', {pointerId: 2, clientX: 100, clientY: 90});
   assert.strictEqual(sy(), 37.5);
   console.log('Image crop pointers: OK');
+
+  // A text-free rotate button sits in the toolbar next to the zoom slider.
+  const rotate = created.find(e => e.type === 'button');
+  assert.ok(rotate, 'rotate button exists');
+  assert.strictEqual(rotate.textContent, '↻');
+  assert.strictEqual(rotate.title, 'Rotate 90° clockwise');
+  const before = changes;
+  dispatch(rotate, 'click', {});
+  assert.strictEqual(changes, before + 1);
+  const noRotate = crop.create({ownerDocument: doc, append() {}}, {width: 128, height: 64, rotate: false});
+  assert.ok(noRotate);
+  console.log('Image crop toolbar: OK');
 })().catch(error => { console.error(error); process.exitCode = 1; });

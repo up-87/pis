@@ -16,6 +16,9 @@
     #result { white-space: pre-wrap; }
     #preview { display: block; width: 256px; max-width: 100%; aspect-ratio: 2 / 1; image-rendering: pixelated; background: #000; margin-top: .6rem; }
     .row { display: flex; gap: .4rem; flex-wrap: wrap; align-items: center; }
+    .brightness-row { flex-wrap: nowrap; }
+    .brightness-row input[type=range] { flex: 1; min-width: 0; }
+    .brightness-row input[type=number] { width: 4.5rem; flex: none; }
     .file-button { display: inline-block; margin-top: .3rem; padding: .6rem; border: 1px solid #888; border-radius: 3px; cursor: pointer; }
     .file-button input { display: none; }
     #crop { margin-top: .6rem; }
@@ -40,7 +43,10 @@
   </form>
   <section id="brightness-section">
     <label for="brightness">Wall brightness</label>
-    <input id="brightness" type="range" min="1" max="100" step="1" value="20">
+    <div class="row brightness-row">
+      <input id="brightness" type="range" min="1" max="100" step="1" value="20">
+      <input id="brightness-number" type="number" min="1" max="100" step="1" value="20" inputmode="numeric" aria-label="Wall brightness in percent"><span>%</span>
+    </div>
   </section>
   <section id="picture-section">
     <h2>Picture</h2>
@@ -49,16 +55,15 @@
       <button id="gallery-open" type="button">Gallery</button>
     </div>
     <div id="gallery" hidden><div id="gallery-grid"></div></div>
-    <div id="crop-area">
-      <div id="crop"></div>
-      <button id="rotate" type="button">Rotate ↻</button>
+    <div id="picture-controls" hidden>
+      <div id="crop-area"><div id="crop"></div></div>
+      <canvas id="preview" width="128" height="64" aria-label="Preview at wall size"></canvas>
+      <label for="seconds">Show for (seconds)</label>
+      <input id="seconds" type="number" min="1" max="86400" step="1" value="30">
+      <label><input id="keep" type="checkbox">Keep until the next control</label>
+      <label id="save-row"><input id="save" type="checkbox">Save to gallery</label>
+      <button id="show-picture" type="button" disabled>Show on wall</button>
     </div>
-    <canvas id="preview" width="128" height="64" aria-label="Preview at wall size"></canvas>
-    <label for="seconds">Show for (seconds)</label>
-    <input id="seconds" type="number" min="1" max="86400" step="1" value="30">
-    <label><input id="keep" type="checkbox">Keep until the next control</label>
-    <label id="save-row"><input id="save" type="checkbox">Save to gallery</label>
-    <button id="show-picture" type="button" disabled>Show on wall</button>
   </section>
   <p id="result" role="status" aria-live="polite"></p>
   <dialog id="delete-dialog">
@@ -95,7 +100,7 @@
     }
     function control(action, body) {
       return send('/api/' + $('target').value + '/' + action, body, data => {
-        if (data.brightness !== undefined) $('brightness').value = String(data.brightness);
+        if (data.brightness !== undefined) showBrightness(data.brightness);
         return data.queued ? 'Message queued.' : 'Normal mode is ' + (data.enabled ? 'on.' : 'off.');
       });
     }
@@ -111,11 +116,29 @@
       $('picture-section').hidden = !wall;
       $('brightness-section').hidden = !wall;
     };
-    $('brightness').onchange = () => {
-      const brightness = Number($('brightness').value);
-      return send('/api/wall/brightness', {brightness}, data => 'Brightness ' + data.brightness + '.');
+    function showBrightness(value) {
+      $('brightness').value = String(value);
+      $('brightness-number').value = String(value);
+    }
+    function setBrightness(brightness) {
+      return send('/api/wall/brightness', {brightness}, data => {
+        showBrightness(data.brightness);
+        return 'Brightness ' + data.brightness + '.';
+      });
+    }
+    $('brightness').oninput = () => { $('brightness-number').value = $('brightness').value; };
+    $('brightness').onchange = () => setBrightness(Number($('brightness').value));
+    $('brightness-number').onchange = () => {
+      const brightness = Number($('brightness-number').value);
+      if (!Number.isInteger(brightness) || brightness < 1 || brightness > 100) {
+        result.textContent = 'Error: brightness must be a whole number from 1 to 100.';
+        $('brightness-number').value = $('brightness').value;
+        return;
+      }
+      $('brightness').value = String(brightness);
+      return setBrightness(brightness);
     };
-    request('/api/wall/status').then(data => { $('brightness').value = String(data.brightness); }, () => {});
+    request('/api/wall/status').then(data => showBrightness(data.brightness), () => {});
 
     // Picture: either a new upload (cropped here) or a saved gallery picture.
     let picked = null;  // {kind: 'upload'} or {kind: 'gallery', id, canvas, tile}
@@ -134,6 +157,7 @@
       const gallery = picked !== null && picked.kind === 'gallery';
       $('crop-area').hidden = gallery;
       $('save-row').hidden = gallery;
+      $('picture-controls').hidden = picked === null;
       $('show-picture').disabled = picked === null;
       drawPreview(picked === null ? null : gallery ? picked.canvas : crop.toCanvas());
     }
@@ -153,7 +177,6 @@
         setPicked({kind: 'upload'});
       } catch (error) { result.textContent = 'Error: could not read that picture.'; }
     };
-    $('rotate').onclick = () => crop.rotate();
     $('keep').onchange = () => { $('seconds').disabled = $('keep').checked; };
 
     function toBase64(canvas) {

@@ -6,6 +6,7 @@
  * covers the frame. Works with touch and mouse (Pointer Events).
  *
  *   const crop = ImageCrop.create(container, {width: 128, height: 64, onChange});
+ *   // Options: maxZoom (8), maxSource (2048 px), rotate (true: show a ↻ button).
  *   await crop.load(file);  crop.rotate();  crop.toCanvas();  // width x height
  *
  * Browser: classic <script>, exposes window.ImageCrop. Node: module.exports
@@ -69,7 +70,9 @@
 
   const STYLE = '.imgcrop-frame{display:block;width:100%;touch-action:none;cursor:grab;' +
     'background:#222;border-radius:6px;user-select:none;-webkit-user-select:none}' +
-    '.imgcrop-frame:active{cursor:grabbing}.imgcrop-zoom{display:block;width:100%;margin-top:.5rem}';
+    '.imgcrop-frame:active{cursor:grabbing}.imgcrop-tools{display:flex;align-items:center;gap:.5rem;margin-top:.5rem}' +
+    '.imgcrop-zoom{flex:1;min-width:0;margin:0}.imgcrop-rotate{flex:none;margin:0;min-width:2.75rem;' +
+    'min-height:2.75rem;font-size:1.3rem;line-height:1;cursor:pointer}';
 
   function injectStyle(doc) {
     if (doc.getElementById('imgcrop-style')) return;
@@ -101,7 +104,7 @@
   }
 
   function create(container, options) {
-    const opts = Object.assign({maxZoom: 8, maxSource: 2048, onChange: null}, options);
+    const opts = Object.assign({maxZoom: 8, maxSource: 2048, rotate: true, onChange: null}, options);
     const outW = opts.width;
     const outH = opts.height;
     if (!(outW > 0 && outH > 0)) throw new Error('width and height are required');
@@ -120,7 +123,21 @@
     slider.value = '1';
     slider.disabled = true;
     slider.setAttribute('aria-label', 'Zoom');
-    container.append(frame, slider);
+    const tools = doc.createElement('div');
+    tools.className = 'imgcrop-tools';
+    tools.append(slider);
+    let rotateButton = null;
+    if (opts.rotate) {
+      rotateButton = doc.createElement('button');
+      rotateButton.type = 'button';
+      rotateButton.className = 'imgcrop-rotate';
+      rotateButton.textContent = '↻';
+      rotateButton.title = 'Rotate 90° clockwise';
+      rotateButton.setAttribute('aria-label', rotateButton.title);
+      rotateButton.disabled = true;
+      tools.append(rotateButton);
+    }
+    container.append(frame, tools);
 
     let base = null;      // downscaled, unrotated picture
     let source = null;    // base rotated by quarterTurns
@@ -237,7 +254,12 @@
     const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(draw) : null;
     if (resizeObserver) resizeObserver.observe(frame);
 
-    return {
+    function setEnabled(enabled) {
+      slider.disabled = !enabled;
+      if (rotateButton) rotateButton.disabled = !enabled;
+    }
+
+    const instance = {
       async load(blob) {
         const image = await decode(blob);
         const width = image.naturalWidth || image.width;
@@ -252,7 +274,7 @@
         ctx.drawImage(image, 0, 0, base.width, base.height);
         if (image.close) image.close();
         quarterTurns = 0;
-        slider.disabled = false;
+        setEnabled(true);
         rebuildSource();
       },
       rotate() {
@@ -279,7 +301,7 @@
         base = source = view = null;
         pointers.clear();
         slider.value = '1';
-        slider.disabled = true;
+        setEnabled(false);
         draw();
         if (opts.onChange) opts.onChange();
       },
@@ -287,10 +309,12 @@
         if (resizeObserver) resizeObserver.disconnect();
         slider.removeEventListener('input', onSlider);
         frame.remove();
-        slider.remove();
+        tools.remove();
         base = source = view = null;
       }
     };
+    if (rotateButton) rotateButton.addEventListener('click', () => instance.rotate());
+    return instance;
   }
 
   const api = {

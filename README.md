@@ -215,8 +215,10 @@ depends on the fonts available on the displays.
 
 For the wall only, the page can also:
 
-- **Show a picture.** Choose a photo, drag it inside the 2:1 frame, zoom with
-  pinch, mouse wheel or the slider, and rotate it clockwise in 90° steps. All
+- **Show a picture.** Choose a photo (the crop, preview and duration controls
+  appear once a picture is picked), drag it inside the 2:1 frame, zoom with
+  pinch, mouse wheel or the slider, and rotate it clockwise in 90° steps with
+  the ↻ button beside the slider. All
   cropping and scaling happens in the browser (`image-crop.js`, a standalone
   reusable script); the wall receives exactly 128×64 RGB pixels. The picture
   shows for 1–86400 seconds or until the next control, replacing the normal
@@ -232,7 +234,8 @@ For the wall only, the page can also:
   pictures ≈ 1.2 MB). "Gallery" lists them to show again; each has a × that
   deletes it after an in-page confirmation. Saving to a full gallery is refused
   and nothing is shown. Deploy and rollback never touch the gallery.
-- **Set the brightness** (1–100, default 20). It applies immediately and is
+- **Set the brightness** (1–100, default 20) with the slider or the editable
+  percent field next to it. It applies immediately and is
   stored with the on/off state in `/var/lib/displays/wall-mode.json`.
 
 **Security:** the page has no password: anyone who can reach it can control

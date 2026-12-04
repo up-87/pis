@@ -7,6 +7,7 @@ const html = fs.readFileSync(path.join(__dirname, '../wall-display/scripts/led/c
 assert.ok(!/type=["']password["']/i.test(html));
 assert.ok(/<script src="\/image-crop\.js"><\/script>/.test(html));
 assert.ok(!/innerHTML/.test(html));
+assert.ok(!/id="rotate"/.test(html), 'rotate lives in the crop toolbar now');
 // `label { display: block }` would otherwise override the hidden attribute.
 assert.ok(/\[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}/.test(html), 'hidden must win over display rules');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
@@ -104,6 +105,9 @@ const body = request => JSON.parse(request.options.body);
   await flush();
   assert.strictEqual(requests[0].url, '/api/wall/status');
   assert.strictEqual(el('brightness').value, '33');
+  assert.strictEqual(el('brightness-number').value, '33');
+  // Until a picture is picked, only "Choose picture" (and "Gallery") show.
+  assert.strictEqual(el('picture-controls').hidden, true);
   assert.strictEqual(crops.length, 1);
   assert.strictEqual(crops[0].container, el('crop'));
   assert.deepStrictEqual([crops[0].options.width, crops[0].options.height], [128, 64]);
@@ -146,6 +150,27 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(last().url, '/api/wall/brightness');
   assert.deepStrictEqual(body(last()), {brightness: 40});
   assert.strictEqual(el('result').textContent, 'Brightness 40.');
+  assert.strictEqual(el('brightness-number').value, '40');
+
+  // Dragging the slider updates the percent field live, without sending.
+  const sentBefore = requests.length;
+  el('brightness').value = '47';
+  fire(el('brightness'), 'input');
+  assert.strictEqual(el('brightness-number').value, '47');
+  assert.strictEqual(requests.length, sentBefore);
+
+  // The percent field is editable and sends on change.
+  el('brightness-number').value = '55';
+  await fire(el('brightness-number'), 'change');
+  assert.deepStrictEqual(body(last()), {brightness: 55});
+  assert.strictEqual(el('brightness').value, '55');
+  assert.strictEqual(el('result').textContent, 'Brightness 55.');
+  const sentValid = requests.length;
+  el('brightness-number').value = '150';
+  await fire(el('brightness-number'), 'change');
+  assert.strictEqual(requests.length, sentValid);
+  assert.ok(el('result').textContent.startsWith('Error:'));
+  assert.strictEqual(el('brightness-number').value, '55');
 
   // Upload, crop, rotate and send with a duration and saving.
   const file = {name: 'photo.jpg'};
@@ -153,10 +178,9 @@ const body = request => JSON.parse(request.options.body);
   el('picture-file').value = 'C:\fakepath\photo.jpg';
   await fire(el('picture-file'), 'change');
   assert.strictEqual(crops[0].loaded, file);
+  assert.strictEqual(el('picture-controls').hidden, false);
   assert.strictEqual(el('picture-file').value, '', 'choosing the same file again must fire change');
   assert.strictEqual(el('show-picture').disabled, false);
-  fire(el('rotate'), 'click');
-  assert.strictEqual(crops[0].rotations, 1);
   el('seconds').value = '45';
   el('save').checked = true;
   await fire(el('show-picture'), 'click');
