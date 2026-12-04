@@ -234,17 +234,38 @@ lost on restart. Messages are limited to 200 printable characters; rendering
 depends on the fonts available on the displays.
 
 Wall messages can use sizes 15–48 and separate text and bar colors; the bar
-grows with the text and stays visible between loop passes. Matrix messages can
-invert the display, showing dark text on a lit background.
+grows with the text and stays visible between loop passes. Uncheck **Show text
+bar** to draw the text without a background bar. Matrix messages can invert
+the display, showing dark text on a lit background. **Stop text** stops the
+current message and clears waiting messages on the selected display, without
+changing its normal mode or stopping a wall picture or video.
 
 The JSON message APIs accept `text` (1–200 printable characters) and optional
 boolean `loop`; wall messages also accept integer `size` (15–48) and
-`text_color` / `bar_color` (`#RRGGBB`), while matrix messages accept boolean
-`invert`. Defaults are one pass, wall size 15 with black text on a white bar,
+`text_color` / `bar_color` (`#RRGGBB`) and boolean `bar_visible`, while matrix
+messages accept boolean `invert`. Defaults are one pass, wall size 15 with black text on a white bar,
 and non-inverted matrix text. Unknown fields and invalid values are rejected;
 existing requests containing only `text` remain supported. The body limit is
 4 KiB and each queue holds eight waiting messages. Deploy the matrix before
 the wall when updating this protocol, with separate approval for each target.
+The new `POST /api/wall/message/stop` and `POST /api/matrix/message/stop`
+routes accept an empty JSON object. The wall forwards the matrix stop to
+`POST /message/stop` using the existing authenticated TLS channel; the wall
+host/origin and matrix peer/token checks apply as for other control requests.
+
+The control page shows **Message**, **Picture**, and **Video** tabs below the
+status message; Message is selected by default, and Matrix offers only Message.
+The **Reset** button beside **Turn off** asks for confirmation before restarting
+the entire selected Raspberry Pi. The wall accepts `POST /api/wall/reset` and
+forwards `POST /api/matrix/reset` to the Matrix over its authenticated TLS
+channel; each accepts `{}` and requests `systemctl reboot --no-block`. A 202
+response means the reboot was requested, not that it completed, and the page
+may disconnect. On-disk mode and brightness settings persist, but queued
+messages and active pictures or videos do not resume after reboot. Reset can
+help recover a responsive Pi whose display process is stuck, but cannot recover
+a Pi or wall control listener that is itself unreachable; it does not diagnose
+the cause of intermittent Matrix freezes. Anyone with access to the page can
+request a whole-Pi reboot, so keep it restricted to the trusted home network.
 
 For the wall only, the page can also:
 
@@ -252,8 +273,10 @@ For the wall only, the page can also:
   appear once a picture is picked), drag it inside the 2:1 frame, zoom with
   pinch, mouse wheel or the slider, and rotate it clockwise in 90° steps with
   the ↻ button beside the slider. Set anti-aliasing strength from 0% (crisp
-  nearest-neighbor pixels) to 100% (smooth, the default); the preview updates
-  immediately and the selected rendering is sent to the wall. This control is
+  nearest-neighbor pixels, the default) to 100% (supersampled smoothing); both
+  crop frame and preview update immediately and the selected rendering is sent
+  to the wall. The visible difference depends on the image, zoom and browser
+  resampling. Transparent pixels are shown and sent over black. This control is
   available for uploads, not finished gallery pictures. All
   cropping and scaling happens in the browser (`image-crop.js`, a standalone
   reusable script); the wall receives exactly 128×64 RGB pixels. The picture
@@ -449,13 +472,15 @@ matrix calls to the matrix API (`GET /status`, `POST /mode`, `POST /message`),
 which still requires its secret. A successful message response means queued; a
 full queue returns HTTP 429.
 
-Wall-only endpoints (`/api/matrix/...` equivalents return 404). `<pixels>` is
+Picture, gallery, brightness and video endpoints are wall-only
+(`/api/matrix/...` equivalents return 404). `<pixels>` is
 base64 of exactly 24576 bytes (128×64 RGB, row-major); `seconds` is 1–86400 or
 `null` (until the next control).
 
 | Method and path | Body | Response |
 | --- | --- | --- |
 | `GET /api/wall/status` | — | `{"enabled": true, "brightness": 20, "video": null, "videoError": null}`; `video` is `{"state": "starting"\|"playing", "loop": bool, "source": "clip"\|"youtube"}` while one runs |
+| `POST /api/wall/reset` or `/api/matrix/reset` | `{}` | 202 `{"rebooting": true}`; 500 if the reboot request fails |
 | `POST /api/wall/brightness` | `{"brightness": 40}` (1–100) | `{"brightness": 40}` |
 | `POST /api/wall/picture` | `{"pixels": <pixels>, "seconds": 30, "save": false}` | `{"picture": true, "seconds": 30, "saved": null}` or the new gallery id; 409 when the gallery is full |
 | `POST /api/wall/picture` | `{"gallery": "<id>", "seconds": null}` | `{"picture": true, "seconds": null}`; 404 for an unknown id |
@@ -537,9 +562,9 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 | Suite | Covers |
 | --- | --- |
 | `test_pi_deploy.py` | Deploy helper: archive validation, backup, rollback, locking, disk checks |
-| `test_wall_control.py` | Wall state, brightness, pictures, gallery, queue, HTTPS server and endpoints, host/origin checks, matrix forwarding, display loop |
+| `test_wall_control.py` | Wall state, brightness, pictures, gallery, queue, reset, HTTPS server and endpoints, host/origin checks, matrix forwarding, display loop |
 | `test_wall_video.py` | Clip storage and caps, YouTube link parsing and `yt-dlp` call, video state and message rules, video endpoints, panel hand-over to `video-viewer` |
-| `test_matrix_control.py` | Matrix state, queue, HTTPS server, token and peer checks |
+| `test_matrix_control.py` | Matrix state, queue, reset, HTTPS server, token and peer checks |
 | `test_display_regressions.py` | Date/text rendering, privilege drop, worker exit and interrupt handling |
 | `test_youtube_api_key.py` | Environment-based YouTube key handling |
 

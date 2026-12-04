@@ -105,6 +105,70 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         self.assertIn(b"text/html", headers["Content-Type"].encode())
         self.assertNotIn(TOKEN.encode(), body)
 
+    def test_message_stop_and_bar_visibility(self):
+        matrix, matrix_server = self.start_matrix()
+        server = self.start_wall(matrix_port=matrix_server.server_address[1])
+        status, _, _ = self.request(server, "POST", "/api/wall/message",
+                                    {"text": "hello", "bar_visible": False})
+        self.assertEqual(status, 202)
+        message, _, generation = self.control.next_message_state()
+        self.assertFalse(message["bar_visible"])
+        self.control.enqueue("pending")
+        for invalid in (1, "false", None):
+            status, _, _ = self.request(server, "POST", "/api/wall/message",
+                                        {"text": "x", "bar_visible": invalid})
+            self.assertEqual(status, 400)
+        status, _, _ = self.request(server, "POST", "/api/wall/message/stop", {"x": 1})
+        self.assertEqual(status, 400)
+        status, _, _ = self.request(server, "POST", "/api/wall/message/stop", {},
+                                    {"Origin": "https://evil.example"})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.request(server, "POST", "/api/wall/message/stop", {})[0], 200)
+        self.assertTrue(self.control.message_stopped(generation))
+        self.assertIsNone(self.control.next_message())
+        self.assertTrue(self.control.get_enabled())
+        self.control.enqueue("new")
+        self.assertEqual(self.control.next_message_state()[0], "new")
+        matrix.enqueue("queued")
+        self.assertEqual(self.request(server, "POST", "/api/matrix/message/stop", {})[0], 200)
+        self.assertIsNone(matrix.next_message())
+
+    def test_reset_routes_reboot_only_the_selected_display(self):
+        matrix_control, matrix_server = self.start_matrix()
+        server = self.start_wall(matrix_port=matrix_server.server_address[1])
+        command = ["/usr/bin/systemctl", "reboot", "--no-block"]
+        with patch("subprocess.run") as reboot:
+            status, body, _ = self.request(server, "POST", "/api/wall/reset", {})
+            self.assertEqual(status, 202)
+            self.assertEqual(json.loads(body), {"rebooting": True})
+            reboot.assert_called_once_with(command, check=True, stdin=self.wall.subprocess.DEVNULL,
+                                           stdout=self.wall.subprocess.DEVNULL,
+                                           stderr=self.wall.subprocess.DEVNULL, timeout=5)
+            self.assertEqual(self.request(server, "POST", "/api/wall/reset", {"enabled": False})[0], 400)
+            self.assertEqual(self.request(server, "POST", "/api/wall/reset", {},
+                                          {"Origin": "https://evil.example"})[0], 403)
+            self.assertEqual(reboot.call_count, 1, "invalid requests must not invoke reboot")
+            self.assertTrue(self.control.get_enabled())
+            self.assertEqual(self.control.get_brightness(), 20)
+            reboot.side_effect = OSError("command unavailable")
+            status, body, _ = self.request(server, "POST", "/api/wall/reset", {})
+            self.assertEqual(status, 500)
+            self.assertEqual(json.loads(body), {"error": "unable to restart display"})
+
+            reboot.side_effect = None
+            reboot.reset_mock()
+            status, body, _ = self.request(server, "POST", "/api/matrix/reset", {})
+            self.assertEqual(status, 202)
+            self.assertEqual(json.loads(body), {"rebooting": True})
+            reboot.assert_called_once_with(command, check=True, stdin=self.wall.subprocess.DEVNULL,
+                                           stdout=self.wall.subprocess.DEVNULL,
+                                           stderr=self.wall.subprocess.DEVNULL, timeout=5)
+            self.assertTrue(matrix_control.get_enabled())
+            reboot.side_effect = OSError("command unavailable")
+            status, body, _ = self.request(server, "POST", "/api/matrix/reset", {})
+            self.assertEqual(status, 500)
+            self.assertEqual(json.loads(body), {"error": "unable to restart display"})
+
     def test_wall_api_rejects_cross_origin_and_host(self):
         server = self.start_wall()
         for headers, expected in (({"Origin": "https://evil.example"}, 403),
@@ -530,7 +594,7 @@ class WallControlTests(TLSFixture, unittest.TestCase):
                 runpy.run_path(str(ROOT / "wall-display/scripts/led/up87piper.py"), run_name="__main__")
 
     def _load_up87(self):
-        rig = types.SimpleNamespace(frames=[], background_calls=[], submitted=[], built=[])
+        rig = types.SimpleNamespace(frames=[], background_calls=[], submitted=[], built=[], text_options=[])
 
         class FakeCanvas:
             def Clear(self):
@@ -578,6 +642,7 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         class Decorator:
             def __init__(self, text, image, literal=False, **options):
                 rig.submitted.append((text, literal))
+                rig.text_options.append(options)
                 self.options = options
                 self.loop = options.get("loop", False)
                 self.remaining = 2
@@ -642,6 +707,24 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         self.control.enqueue("loop", loop=True)
         rig.run_frames(count=5, on_frame=lambda frame: self.control.set_enabled(True) if frame == 2 else None)
         self.assertFalse(getattr(rig.frames[-1], "message", False))
+
+    def test_stop_interrupts_active_wall_text_and_preserves_picture(self):
+        for loop in (False, True):
+            with self.subTest(loop=loop):
+                rig = self._load_up87()
+                pixels = bytes(PICTURE_SIZE)
+                self.control.show_picture(pixels, None)
+                self.control.enqueue("active", loop=loop, bar_visible=False)
+                def stop(frame):
+                    if frame == 1:
+                        self.control.enqueue("queued")
+                        self.control.stop_messages()
+                rig.run_frames(count=4, on_frame=stop)
+                self.assertEqual(rig.submitted, [("active", True)])
+                self.assertIs(rig.text_options[0]["barVisible"], False)
+                self.assertTrue(getattr(rig.frames[0], "message", False))
+                self.assertFalse(getattr(rig.frames[1], "message", False))
+                self.assertTrue(all(rig.is_picture(frame) for frame in rig.frames))
 
     def test_wall_shows_picture_with_text_over_it_when_off(self):
         rig = self._load_up87()

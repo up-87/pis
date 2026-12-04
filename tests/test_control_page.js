@@ -9,6 +9,9 @@ assert.ok(/<script src="\/image-crop\.js"><\/script>/.test(html));
 assert.ok(/<script src="\/video-encode\.js"><\/script>/.test(html));
 assert.ok(!/innerHTML/.test(html));
 assert.ok(!/id="rotate"/.test(html), 'rotate lives in the crop toolbar now');
+assert.ok(/\.mode-controls #reset\s*\{\s*margin-left:\s*auto;/.test(html),
+          'Reset is right aligned beside the mode buttons');
+assert.ok(html.indexOf('id="off"') < html.indexOf('id="reset"'), 'Reset follows Turn off');
 // `label { display: block }` would otherwise override the hidden attribute.
 assert.ok(/\[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}/.test(html), 'hidden must win over display rules');
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
@@ -16,10 +19,11 @@ const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const PICTURE_BYTES = 128 * 64 * 3;
 const drawn = [];
 const previewDraws = [];
+let rgbaPixel = [1, 2, 3, 255];
 const ctx = {
   getImageData: () => {
     const data = new Uint8ClampedArray(128 * 64 * 4);
-    for (let i = 0; i < data.length; i += 4) data.set([1, 2, 3, 255], i);
+    for (let i = 0; i < data.length; i += 4) data.set(rgbaPixel, i);
     return {data};
   },
   createImageData: (w, h) => ({data: new Uint8ClampedArray(w * h * 4)}),
@@ -62,6 +66,7 @@ const ImageCrop = {
       rotate() { crop.rotations++; options.onChange(); },
       hasImage: () => crop.loaded !== null,
       clear() { crop.loaded = null; },
+      setAntiAliasStrength(strength) { crop.frameStrength = strength; },
       toCanvas: strength => { crop.strengths.push(strength); return makeElement('canvas'); }};
     crops.push(crop);
     return crop;
@@ -73,10 +78,13 @@ const clipId = 'c'.repeat(16);
 const pixels = Buffer.alloc(PICTURE_BYTES, 7).toString('base64');
 const requests = [];
 let override = null;
+const confirmations = [];
+let confirmResult = true;
 let statusVideo = null, statusError = null;
 function route(url, options) {
   if (override) return override;
   const method = options.method;
+  if (url.endsWith('/reset')) return {ok: true, status: 200, data: {rebooting: true}};
   if (url === '/api/wall/status') {
     return {ok: true, status: 200, data: {enabled: true, brightness: 33, video: statusVideo, videoError: statusError}};
   }
@@ -119,6 +127,7 @@ const VideoEncode = {
 };
 const context = {
   document, ImageCrop, VideoEncode,
+  confirm: message => { confirmations.push(message); return confirmResult; },
   URL: {createObjectURL: () => 'blob:clip', revokeObjectURL: url => revoked.push(url)},
   setTimeout: (fn, ms) => { timers.push({fn, ms}); return timers.length; },
   btoa: s => Buffer.from(s, 'binary').toString('base64'),
@@ -130,7 +139,8 @@ const context = {
   }
 };
 el('seconds').value = '30';
-el('antialias-strength').value = '100';
+el('antialias-strength').value = '0';
+el('bar-visible').checked = true;
 vm.runInNewContext(script, context);
 const last = () => requests[requests.length - 1];
 const lastTo = url => requests.filter(r => r.url === url).pop();
@@ -149,6 +159,22 @@ const body = request => JSON.parse(request.options.body);
   assert.deepStrictEqual([crops[0].options.width, crops[0].options.height], [128, 64]);
   assert.strictEqual(el('show-picture').disabled, true);
 
+  assert.ok(html.indexOf('id="result"') < html.indexOf('id="content-tabs"'),
+            'content tabs must follow the Check Mode info text');
+  assert.strictEqual(el('content-tab-message')['aria-selected'], 'true');
+  assert.strictEqual(el('message-section').hidden, false);
+  assert.strictEqual(el('picture-section').hidden, true);
+  assert.strictEqual(el('video-section').hidden, true);
+  fire(el('content-tab-picture'), 'click');
+  assert.strictEqual(el('content-tab-picture')['aria-selected'], 'true');
+  assert.strictEqual(el('picture-section').hidden, false);
+  assert.strictEqual(el('message-section').hidden, true);
+  fire(el('content-tab-video'), 'click');
+  assert.strictEqual(el('video-section').hidden, false);
+  assert.strictEqual(el('picture-section').hidden, true);
+  fire(el('content-tab-message'), 'click');
+  assert.strictEqual(el('message-section').hidden, false);
+
   // The display is chosen with tabs; Wall starts selected.
   assert.ok(!/<select id="target"/.test(html));
   assert.ok(/role="tablist"/.test(html));
@@ -163,12 +189,35 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(el('wall-text-options').hidden, true);
   assert.strictEqual(el('matrix-text-options').hidden, false);
   assert.strictEqual(el('text-size').disabled, true);
+  assert.strictEqual(el('content-tab-picture').hidden, true);
+  assert.strictEqual(el('content-tab-video').hidden, true);
+  assert.strictEqual(el('content-tab-message')['aria-selected'], 'true');
+  assert.strictEqual(el('message-section').hidden, false);
+  assert.strictEqual(el('picture-section').hidden, true);
+  assert.strictEqual(el('video-section').hidden, true);
   fire(el('tab-wall'), 'click');
-  assert.strictEqual(el('picture-section').hidden, false);
+  assert.strictEqual(el('content-tab-picture').hidden, false);
+  assert.strictEqual(el('picture-section').hidden, true);
   assert.strictEqual(el('brightness-section').hidden, false);
   assert.strictEqual(el('wall-text-options').hidden, false);
   assert.strictEqual(el('matrix-text-options').hidden, true);
   assert.strictEqual(el('text-size').disabled, false);
+
+  const beforeCancelledReset = requests.length;
+  confirmResult = false;
+  await fire(el('reset'), 'click');
+  assert.strictEqual(requests.length, beforeCancelledReset, 'cancel leaves the Raspberry Pi running');
+  assert.ok(confirmations[confirmations.length - 1].includes('entire wall Raspberry Pi'));
+  confirmResult = true;
+  await fire(el('reset'), 'click');
+  assert.strictEqual(last().url, '/api/wall/reset');
+  assert.deepStrictEqual(body(last()), {});
+  assert.ok(el('result').textContent.includes('may disconnect'));
+  fire(el('tab-matrix'), 'click');
+  await fire(el('reset'), 'click');
+  assert.strictEqual(last().url, '/api/matrix/reset');
+  assert.ok(confirmations[confirmations.length - 1].includes('entire matrix Raspberry Pi'));
+  fire(el('tab-wall'), 'click');
 
   // Existing mode and message controls go to the selected display.
   fire(el('tab-matrix'), 'click');
@@ -195,9 +244,17 @@ const body = request => JSON.parse(request.options.body);
   el('text-size').value = '30';
   el('text-color').value = '#123456';
   el('bar-color').value = '#abcdef';
+  el('bar-visible').checked = false;
   fire(el('message-form'), 'submit');
   await flush();
-  assert.deepStrictEqual(body(last()), {text: 'Hello <world>', loop: true, size: 30, text_color: '#123456', bar_color: '#abcdef'});
+  assert.deepStrictEqual(body(last()), {text: 'Hello <world>', loop: true, size: 30, text_color: '#123456', bar_color: '#abcdef', bar_visible: false});
+  await fire(el('stop-text'), 'click');
+  assert.strictEqual(last().url, '/api/wall/message/stop');
+  assert.deepStrictEqual(body(last()), {});
+  fire(el('tab-matrix'), 'click');
+  await fire(el('stop-text'), 'click');
+  assert.strictEqual(last().url, '/api/matrix/message/stop');
+  fire(el('tab-wall'), 'click');
   override = {ok: false, status: 500, data: {error: '<script>failed</script>'}};
   await el('status').onclick();
   assert.strictEqual(el('result').textContent, 'Error: <script>failed</script>');
@@ -240,13 +297,15 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(el('picture-controls').hidden, false);
   assert.strictEqual(el('picture-file').value, '', 'choosing the same file again must fire change');
   assert.strictEqual(el('show-picture').disabled, false);
-  assert.strictEqual(crops[0].strengths[crops[0].strengths.length - 1], 100);
+  assert.strictEqual(crops[0].strengths[crops[0].strengths.length - 1], 0);
+  assert.strictEqual(crops[0].frameStrength, 0, 'the newly revealed crop frame is rendered at the selected strength');
   assert.ok(/id="antialias-strength"[^>]*type="range"/.test(html));
-  assert.ok(/id="antialias-strength"[^>]*value="100"/.test(html));
+  assert.ok(/id="antialias-strength"[^>]*value="0"/.test(html));
   const previewBeforeAntialias = previewDraws.length;
   const requestsBeforeAntialias = requests.length;
   el('antialias-strength').value = '40';
   fire(el('antialias-strength'), 'input');
+  assert.strictEqual(crops[0].frameStrength, 40);
   assert.strictEqual(el('antialias-value').textContent, '40%');
   assert.strictEqual(crops[0].strengths[crops[0].strengths.length - 1], 40);
   assert.ok(previewDraws.length > previewBeforeAntialias, 'changing strength redraws the upload preview');
@@ -264,6 +323,12 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(raw.length, PICTURE_BYTES);
   assert.deepStrictEqual([...raw.subarray(0, 6)], [1, 2, 3, 1, 2, 3]);
   assert.strictEqual(el('result').textContent, 'Picture shown for 45 s. Saved to gallery.');
+
+  rgbaPixel = [200, 100, 50, 128];
+  await fire(el('show-picture'), 'click');
+  assert.deepStrictEqual([...Buffer.from(body(last()).pixels, 'base64').subarray(0, 3)], [100, 50, 25],
+                         'transparent pixels are composited onto the preview background');
+  rgbaPixel = [1, 2, 3, 255];
 
   // Keep until the next control sends null and disables the seconds field.
   el('save').checked = false;
@@ -343,10 +408,12 @@ const body = request => JSON.parse(request.options.body);
   await fire(el('picture-file'), 'change');
   assert.strictEqual(el('save-row').hidden, false);
 
-  // Video section follows the Wall tab; nothing to play yet.
+  // Video is Wall-only and selected with its content tab.
   fire(el('tab-matrix'), 'click');
   assert.strictEqual(el('video-section').hidden, true);
+  assert.strictEqual(el('content-tab-video').hidden, true);
   fire(el('tab-wall'), 'click');
+  fire(el('content-tab-video'), 'click');
   assert.strictEqual(el('video-section').hidden, false);
   assert.strictEqual(el('video-controls').hidden, true);
   assert.strictEqual(el('play-video').disabled, true);

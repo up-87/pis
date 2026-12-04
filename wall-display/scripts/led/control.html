@@ -18,6 +18,8 @@
     .tabs { display: flex; margin-top: 1rem; border-bottom: 2px solid #ccc; }
     .tabs button { flex: 1; margin: 0 0 -2px; padding: .7rem; border: none; border-bottom: 3px solid transparent; background: none; cursor: pointer; font-weight: 600; color: #666; }
     .tabs button[aria-selected="true"] { color: inherit; border-bottom-color: #2a7; }
+    .mode-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; }
+    .mode-controls #reset { margin-left: auto; }
     .row { display: flex; gap: .4rem; flex-wrap: wrap; align-items: center; }
     .brightness-row { flex-wrap: nowrap; }
     .brightness-row input[type=range] { flex: 1; min-width: 0; }
@@ -45,27 +47,40 @@
     <button id="tab-wall" type="button" role="tab" aria-selected="true">Wall</button>
     <button id="tab-matrix" type="button" role="tab" aria-selected="false">Matrix</button>
   </div>
-  <p><button id="status" type="button">Check mode</button><button id="on" type="button">Turn on</button><button id="off" type="button">Turn off</button></p>
-  <form id="message-form">
-    <label for="message">Message</label>
-    <input id="message" maxlength="200" required>
-    <label><input id="message-loop" type="checkbox"> Loop message</label>
-    <div id="wall-text-options">
-      <label for="text-size">Text size</label><input id="text-size" type="number" min="15" max="48" value="15" required>
-      <label for="text-color">Text color</label><input id="text-color" type="color" value="#000000">
-      <label for="bar-color">Bar color</label><input id="bar-color" type="color" value="#ffffff">
-    </div>
-    <div id="matrix-text-options" hidden><label><input id="text-invert" type="checkbox"> Invert text</label></div>
-    <button type="submit">Send message</button>
-  </form>
-  <section id="brightness-section">
-    <label for="brightness">Wall brightness</label>
-    <div class="row brightness-row">
-      <input id="brightness" type="range" min="1" max="100" step="1" value="20">
-      <input id="brightness-number" type="number" min="1" max="100" step="1" value="20" inputmode="numeric" aria-label="Wall brightness in percent"><span>%</span>
-    </div>
+  <div class="mode-controls">
+    <button id="status" type="button">Check mode</button><button id="on" type="button">Turn on</button><button id="off" type="button">Turn off</button>
+    <button id="reset" type="button">Reset</button>
+  </div>
+  <p id="result" role="status" aria-live="polite"></p>
+  <div id="content-tabs" class="tabs" role="tablist" aria-label="Content">
+    <button id="content-tab-message" type="button" role="tab" aria-selected="true" aria-controls="message-section">Message</button>
+    <button id="content-tab-picture" type="button" role="tab" aria-selected="false" aria-controls="picture-section">Picture</button>
+    <button id="content-tab-video" type="button" role="tab" aria-selected="false" aria-controls="video-section">Video</button>
+  </div>
+  <section id="message-section" role="tabpanel" aria-labelledby="content-tab-message">
+    <form id="message-form">
+      <label for="message">Message</label>
+      <input id="message" maxlength="200" required>
+      <label><input id="message-loop" type="checkbox"> Loop message</label>
+      <div id="wall-text-options">
+        <label for="text-size">Text size</label><input id="text-size" type="number" min="15" max="48" value="15" required>
+        <label for="text-color">Text color</label><input id="text-color" type="color" value="#000000">
+        <label for="bar-color">Bar color</label><input id="bar-color" type="color" value="#ffffff">
+        <label><input id="bar-visible" type="checkbox" checked> Show text bar</label>
+      </div>
+      <div id="matrix-text-options" hidden><label><input id="text-invert" type="checkbox"> Invert text</label></div>
+      <button type="submit">Send message</button>
+      <button id="stop-text" type="button">Stop text</button>
+    </form>
+    <section id="brightness-section">
+      <label for="brightness">Wall brightness</label>
+      <div class="row brightness-row">
+        <input id="brightness" type="range" min="1" max="100" step="1" value="20">
+        <input id="brightness-number" type="number" min="1" max="100" step="1" value="20" inputmode="numeric" aria-label="Wall brightness in percent"><span>%</span>
+      </div>
+    </section>
   </section>
-  <section id="picture-section">
+  <section id="picture-section" role="tabpanel" aria-labelledby="content-tab-picture" hidden>
     <h2>Picture</h2>
     <div class="row">
       <label class="file-button">Choose picture<input id="picture-file" type="file" accept="image/*"></label>
@@ -77,8 +92,8 @@
         <div id="crop"></div>
         <label for="antialias-strength">Anti-aliasing strength</label>
         <div class="antialias-row">
-          <input id="antialias-strength" type="range" min="0" max="100" step="1" value="100">
-          <output id="antialias-value" for="antialias-strength">100%</output>
+          <input id="antialias-strength" type="range" min="0" max="100" step="1" value="0">
+          <output id="antialias-value" for="antialias-strength">0%</output>
         </div>
       </div>
       <canvas id="preview" width="128" height="64" aria-label="Preview at wall size"></canvas>
@@ -89,7 +104,7 @@
       <button id="show-picture" type="button" disabled>Show on wall</button>
     </div>
   </section>
-  <section id="video-section">
+  <section id="video-section" role="tabpanel" aria-labelledby="content-tab-video" hidden>
     <h2>Video</h2>
     <div class="row">
       <label class="file-button">Choose video<input id="video-file" type="file" accept="video/*"></label>
@@ -104,7 +119,6 @@
     <label><input id="video-loop" type="checkbox">Loop until the next control</label>
     <p class="row"><button id="play-video" type="button" disabled>Play clip on wall</button><button id="play-youtube" type="button">Play YouTube on wall</button></p>
   </section>
-  <p id="result" role="status" aria-live="polite"></p>
   <dialog id="delete-dialog">
     <p>Delete this from the gallery?</p>
     <button id="delete-cancel" type="button">Cancel</button><button id="delete-confirm" type="button">Delete</button>
@@ -147,6 +161,12 @@
     $('status').onclick = () => control('status');
     $('on').onclick = () => control('mode', {enabled: true});
     $('off').onclick = () => control('mode', {enabled: false});
+    $('reset').onclick = () => {
+      const target = display === 'wall' ? 'wall' : 'matrix';
+      if (!confirm('Reset will restart the entire ' + target + ' Raspberry Pi. Continue?')) return;
+      return send('/api/' + display + '/reset', {}, () =>
+        'Restart requested; this page may disconnect while the Raspberry Pi restarts.');
+    };
     $('message-form').onsubmit = event => {
       event.preventDefault();
       const body = {text: $('message').value, loop: $('message-loop').checked};
@@ -154,22 +174,39 @@
         body.size = Number($('text-size').value);
         body.text_color = $('text-color').value;
         body.bar_color = $('bar-color').value;
+        body.bar_visible = $('bar-visible').checked;
       } else body.invert = $('text-invert').checked;
       control('message', body);
     };
+    $('stop-text').onclick = () => send('/api/' + display + '/message/stop', {}, () => 'Text stopped.');
     let display = 'wall';
+    let content = 'message';
+    function selectContent(next) {
+      content = next;
+      for (const name of ['message', 'picture', 'video']) {
+        $('content-tab-' + name).setAttribute('aria-selected', String(name === content));
+      }
+      $('message-section').hidden = content !== 'message';
+      $('picture-section').hidden = content !== 'picture';
+      $('video-section').hidden = content !== 'video';
+    }
     function selectDisplay(next) {
       display = next;
       for (const name of ['wall', 'matrix']) $('tab-' + name).setAttribute('aria-selected', String(name === next));
-      $('picture-section').hidden = next !== 'wall';
-      $('video-section').hidden = next !== 'wall';
       $('brightness-section').hidden = next !== 'wall';
       $('wall-text-options').hidden = next !== 'wall';
       $('matrix-text-options').hidden = next !== 'matrix';
       $('text-size').disabled = next !== 'wall';
+      $('content-tab-picture').hidden = next !== 'wall';
+      $('content-tab-video').hidden = next !== 'wall';
+      if (next === 'matrix') content = 'message';
+      selectContent(content);
     }
     $('tab-wall').onclick = () => selectDisplay('wall');
     $('tab-matrix').onclick = () => selectDisplay('matrix');
+    for (const name of ['message', 'picture', 'video']) {
+      $('content-tab-' + name).onclick = () => selectContent(name);
+    }
     function showBrightness(value) {
       $('brightness').value = String(value);
       $('brightness-number').value = String(value);
@@ -219,6 +256,7 @@
       $('save-row').hidden = gallery;
       $('picture-controls').hidden = picked === null;
       $('show-picture').disabled = picked === null;
+      if (picked && picked.kind === 'upload') crop.setAntiAliasStrength(Number($('antialias-strength').value));
       drawPreview(picked === null ? null : gallery ? picked.canvas : uploadCanvas());
     }
     const crop = ImageCrop.create($('crop'), {
@@ -239,6 +277,7 @@
     };
     $('antialias-strength').oninput = () => {
       $('antialias-value').textContent = $('antialias-strength').value + '%';
+      crop.setAntiAliasStrength(Number($('antialias-strength').value));
       if (picked && picked.kind === 'upload') drawPreview(uploadCanvas());
     };
     $('keep').onchange = () => { $('seconds').disabled = $('keep').checked; };
@@ -251,7 +290,10 @@
     function rgbBase64(rgba) {
       const rgb = new Uint8Array(WIDTH * HEIGHT * 3);
       for (let i = 0, j = 0; i < rgba.length; i += 4) {
-        rgb[j++] = rgba[i]; rgb[j++] = rgba[i + 1]; rgb[j++] = rgba[i + 2];
+        const alpha = rgba[i + 3] / 255;
+        rgb[j++] = Math.round(rgba[i] * alpha);
+        rgb[j++] = Math.round(rgba[i + 1] * alpha);
+        rgb[j++] = Math.round(rgba[i + 2] * alpha);
       }
       return bytesToBase64(rgb);
     }

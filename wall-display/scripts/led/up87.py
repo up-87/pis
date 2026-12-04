@@ -33,19 +33,24 @@ class UP87Matrix(ledbase.LedBase):
         self.textDecorator = None
         self.textLoop = False
         self.textRevision = 0
+        self.textGeneration = None
         self.pictureRaw = None
         self.pictureImg = None
         self.brightness = None
         self.__run = True
 
     def decorate(self, img):
-        if self.textDecorator is not None and self.textLoop and self.control.loop_interrupted(self.textRevision):
+        if (self.textDecorator is not None and self.control is not None and
+                ((self.textGeneration is not None and self.control.message_stopped(self.textGeneration)) or
+                 (self.textLoop and self.control.loop_interrupted(self.textRevision)))):
             self.textDecorator = None
             self.textLoop = False
+            self.textGeneration = None
         if self.textDecorator is None:
-            revision = self.control.mode_revision() if self.control is not None else 0
-            message = self.control.next_message() if self.control is not None else None
+            message, revision, generation = (self.control.next_message_state() if self.control is not None
+                                             else (None, 0, None))
             if message is not None:
+                self.textGeneration = generation
                 if isinstance(message, dict):
                     def color(value):
                         return tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))
@@ -54,11 +59,13 @@ class UP87Matrix(ledbase.LedBase):
                     self.textDecorator = DecoratorText(message["text"], img, literal=True,
                         loop=self.textLoop, size=message.get("size", 15),
                         colorFg=color(message.get("text_color", "#000000")),
-                        colorBg=color(message.get("bar_color", "#ffffff")))
+                        colorBg=color(message.get("bar_color", "#ffffff")),
+                        barVisible=message.get("bar_visible", True))
                 else:
                     self.textDecorator = DecoratorText(message, img, literal=True)
             elif not self.textQueue.empty():
                 textConfig = self.textQueue.get()
+                self.textGeneration = None
                 self.textDecorator = DecoratorText(textConfig, img)
         if self.textDecorator is not None:
             self.textDecorator = self.textDecorator.decorate(img)

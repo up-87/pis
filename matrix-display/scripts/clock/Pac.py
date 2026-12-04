@@ -94,13 +94,15 @@ class PacMan(threading.Thread):
         looping = False
         inverted = False
         revision = 0
+        generation = 0
 
         while self.__Run:
-            if message is not None and looping and self.control.loop_interrupted(revision):
+            if (message is not None and self.control is not None and
+                    (self.control.message_stopped(generation) or
+                     (looping and self.control.loop_interrupted(revision)))):
                 message = None
             if self.control is not None and message is None:
-                revision = self.control.mode_revision()
-                message = self.control.next_message()
+                message, revision, generation = self.control.next_message_state()
                 x = self.device.width
                 looping = isinstance(message, dict) and message.get('loop', False)
                 inverted = isinstance(message, dict) and message.get('invert', False)

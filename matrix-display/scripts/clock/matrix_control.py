@@ -7,6 +7,7 @@ import re
 import socket
 import ssl
 import stat
+import subprocess
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -22,6 +23,7 @@ class MatrixControl:
         self.lock = threading.Lock()
         self.messages = queue.Queue(maxsize=queue_size)
         self.revision = 0
+        self.message_generation = 0
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -59,17 +61,33 @@ class MatrixControl:
         if (set(options) - {"loop", "invert"}
                 or any(type(value) is not bool for value in options.values())):
             raise ValueError("invalid message options")
-        try:
-            self.messages.put_nowait(dict(text=text, **options) if options else text)
-            return True
-        except queue.Full:
-            return False
+        with self.lock:
+            try:
+                self.messages.put_nowait(dict(text=text, **options) if options else text)
+                return True
+            except queue.Full:
+                return False
 
     def next_message(self):
-        try:
-            return self.messages.get_nowait()
-        except queue.Empty:
-            return None
+        return self.next_message_state()[0]
+
+    def next_message_state(self):
+        with self.lock:
+            try:
+                message = self.messages.get_nowait()
+            except queue.Empty:
+                message = None
+            return message, self.revision, self.message_generation
+
+    def stop_messages(self):
+        with self.lock:
+            self.message_generation += 1
+            while not self.messages.empty():
+                self.messages.get_nowait()
+
+    def message_stopped(self, generation):
+        with self.lock:
+            return generation != self.message_generation
 
     def mode_revision(self):
         with self.lock:
@@ -213,6 +231,18 @@ class _Handler(BaseHTTPRequestHandler):
                     self._reply(202, {"queued": True})
                 else:
                     self._reply(429, {"error": "message queue full"})
+            elif self.path == "/message/stop" and not body:
+                self.server.control.stop_messages()
+                self._reply(200, {"stopped": True})
+            elif self.path == "/reset" and not body:
+                try:
+                    subprocess.run(["/usr/bin/systemctl", "reboot", "--no-block"], check=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    self._reply(500, {"error": "unable to restart display"})
+                else:
+                    self._reply(202, {"rebooting": True})
             else:
                 raise ValueError("invalid request")
         except (ValueError, UnicodeError):

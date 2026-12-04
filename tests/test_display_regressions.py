@@ -176,6 +176,17 @@ class DisplayRegressionTests(unittest.TestCase):
         self.assertGreater(len(draw.texts), 128)
         self.assertLess(rectangles[25][0][0][1], 46)
 
+    def test_hidden_bar_still_draws_text(self):
+        draw = FakeDraw()
+        rectangles = []
+        draw.rectangle = lambda *args, **kwargs: rectangles.append(args)
+        with patch.object(self.decorator_text.ImageDraw, "Draw", return_value=draw):
+            decorator = self.decorator_text.DecoratorText("hello", FakeImage(), barVisible=False)
+            for _ in range(250):
+                decorator.decorate(FakeImage())
+        self.assertEqual(rectangles, [])
+        self.assertTrue(draw.texts)
+
     def test_wall_driver_privilege_drop_is_enabled_by_default_and_configurable(self):
         options = types.SimpleNamespace()
         with patch.object(self.ledbase, "RGBMatrixOptions", return_value=options):

@@ -134,6 +134,7 @@ class WallControl:
         self.gallery_lock = threading.Lock()  # disk IO stays off the display loop's lock
         self.messages = queue.Queue(maxsize=queue_size)
         self.revision = 0
+        self.message_generation = 0
         try:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -475,26 +476,42 @@ class WallControl:
         if (not isinstance(text, str) or not text.strip() or len(text) > 200
                 or not text.isprintable()):
             raise ValueError("text must be 1 to 200 printable characters")
-        if (set(options) - {"loop", "size", "text_color", "bar_color"}
+        if (set(options) - {"loop", "size", "text_color", "bar_color", "bar_visible"}
                 or ("loop" in options and type(options["loop"]) is not bool)
+                or ("bar_visible" in options and type(options["bar_visible"]) is not bool)
                 or ("size" in options and (type(options["size"]) is not int or not 15 <= options["size"] <= 48))
                 or any(not isinstance(options[key], str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", options[key])
                        for key in ("text_color", "bar_color") if key in options)):
             raise ValueError("invalid message options")
-        try:
-            self.messages.put_nowait(dict(text=text, **options) if options else text)
-            return True
-        except queue.Full:
-            return False
+        with self.lock:
+            try:
+                self.messages.put_nowait(dict(text=text, **options) if options else text)
+                return True
+            except queue.Full:
+                return False
 
     def next_message(self):
+        return self.next_message_state()[0]
+
+    def next_message_state(self):
         with self.lock:
-            if self.video is not None and not self.video.loop:
-                return None
-        try:
-            return self.messages.get_nowait()
-        except queue.Empty:
-            return None
+            message = None
+            if self.video is None or self.video.loop:
+                try:
+                    message = self.messages.get_nowait()
+                except queue.Empty:
+                    pass
+            return message, self.revision, self.message_generation
+
+    def stop_messages(self):
+        with self.lock:
+            self.message_generation += 1
+            while not self.messages.empty():
+                self.messages.get_nowait()
+
+    def message_stopped(self, generation):
+        with self.lock:
+            return generation != self.message_generation
 
     def mode_revision(self):
         with self.lock:
@@ -640,7 +657,7 @@ class _Handler(BaseHTTPRequestHandler):
             if len(data) > MAX_BODY:
                 raise ValueError("oversized response")
             result = json.loads(data.decode("utf-8"))
-            if response.status not in (200, 202, 400, 429):
+            if response.status not in (200, 202, 400, 429, 500):
                 raise ValueError("matrix request failed")
             self._reply(response.status, result)
         except (OSError, ValueError, http.client.HTTPException):
@@ -683,7 +700,10 @@ class _Handler(BaseHTTPRequestHandler):
                  "/api/wall/picture": ("wall", "picture"), "/api/wall/brightness": ("wall", "brightness"),
                  "/api/wall/gallery/delete": ("wall", "gallery_delete"),
                  "/api/wall/video": ("wall", "video"), "/api/wall/video/stop": ("wall", "video_stop"),
-                 "/api/matrix/mode": ("matrix", "mode"), "/api/matrix/message": ("matrix", "message")}
+                 "/api/matrix/mode": ("matrix", "mode"), "/api/matrix/message": ("matrix", "message"),
+                 "/api/wall/message/stop": ("wall", "message/stop"),
+                 "/api/matrix/message/stop": ("matrix", "message/stop"),
+                 "/api/wall/reset": ("wall", "reset"), "/api/matrix/reset": ("matrix", "reset")}
         if self.path not in paths:
             self._reply(404, {"error": "not found"})
             return
@@ -705,8 +725,10 @@ class _Handler(BaseHTTPRequestHandler):
                 raise ValueError("invalid mode")
             if action == "message" and ("text" not in body or set(body) -
                     ({"text", "loop", "invert"} if target == "matrix" else
-                     {"text", "loop", "size", "text_color", "bar_color"})):
+                     {"text", "loop", "size", "text_color", "bar_color", "bar_visible"})):
                 raise ValueError("invalid message")
+            if action in ("message/stop", "reset") and body:
+                raise ValueError("invalid request")
             if target == "matrix":
                 self._forward("POST", action, body)
             elif action == "mode":
@@ -718,6 +740,18 @@ class _Handler(BaseHTTPRequestHandler):
                     self._reply(202, {"queued": True})
                 else:
                     self._reply(429, {"error": "message queue full"})
+            elif action == "message/stop":
+                self.server.control.stop_messages()
+                self._reply(200, {"stopped": True})
+            elif action == "reset":
+                try:
+                    subprocess.run(["/usr/bin/systemctl", "reboot", "--no-block"], check=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    self._reply(500, {"error": "unable to restart display"})
+                else:
+                    self._reply(202, {"rebooting": True})
             elif action == "brightness":
                 if set(body) != {"brightness"}:
                     raise ValueError("invalid brightness")

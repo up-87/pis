@@ -69,7 +69,7 @@
   }
 
   const STYLE = '.imgcrop-frame{display:block;width:100%;touch-action:none;cursor:grab;' +
-    'background:#222;border-radius:6px;user-select:none;-webkit-user-select:none}' +
+    'background:#000;border-radius:6px;user-select:none;-webkit-user-select:none}' +
     '.imgcrop-frame:active{cursor:grabbing}.imgcrop-tools{display:flex;align-items:center;gap:.5rem;margin-top:.5rem}' +
     '.imgcrop-zoom{flex:1;min-width:0;margin:0}.imgcrop-rotate{flex:none;margin:0;min-width:2.75rem;' +
     'min-height:2.75rem;font-size:1.3rem;line-height:1;cursor:pointer}';
@@ -143,6 +143,7 @@
     let source = null;    // base rotated by quarterTurns
     let quarterTurns = 0;
     let view = null;
+    let previewStrength = 0;
     const pointers = new Map();
     let pinch = null;
 
@@ -163,9 +164,52 @@
       const ctx = frame.getContext('2d');
       ctx.clearRect(0, 0, w, h);
       if (!source) return;
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(renderOutput(previewStrength), 0, 0, w, h);
+    }
+
+    function renderOutput(antiAliasStrength) {
+      const out = doc.createElement('canvas');
+      out.width = outW;
+      out.height = outH;
+      if (!source) return out;
+      const value = Number(antiAliasStrength);
+      const strength = Number.isFinite(value) ? clamp(value, 0, 100) : 0;
+      const ctx = out.getContext('2d');
       const r = sourceRect(view, ...geometryArgs());
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(source, r.sx, r.sy, r.sw, r.sh, 0, 0, w, h);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(source, r.sx, r.sy, r.sw, r.sh, 0, 0, outW, outH);
+      if (!strength) return out;
+
+      const sample = doc.createElement('canvas');
+      sample.width = outW * 4;
+      sample.height = outH * 4;
+      const sampleCtx = sample.getContext('2d');
+      sampleCtx.imageSmoothingEnabled = true;
+      sampleCtx.imageSmoothingQuality = 'high';
+      sampleCtx.drawImage(source, r.sx, r.sy, r.sw, r.sh, 0, 0, sample.width, sample.height);
+      const samples = sampleCtx.getImageData(0, 0, sample.width, sample.height).data;
+      const image = ctx.getImageData(0, 0, outW, outH);
+      const mix = strength / 100;
+      for (let y = 0; y < outH; y++) for (let x = 0; x < outW; x++) {
+        const i = (y * outW + x) * 4;
+        let alpha = 0, red = 0, green = 0, blue = 0;
+        for (let sy = 0; sy < 4; sy++) for (let sx = 0; sx < 4; sx++) {
+          const j = ((y * 4 + sy) * sample.width + x * 4 + sx) * 4;
+          const a = samples[j + 3];
+          alpha += a; red += samples[j] * a; green += samples[j + 1] * a; blue += samples[j + 2] * a;
+        }
+        const originalAlpha = image.data[i + 3];
+        const resultAlpha = originalAlpha * (1 - mix) + alpha / 16 * mix;
+        const channels = [red, green, blue];
+        for (let c = 0; c < 3; c++) {
+          image.data[i + c] = resultAlpha ?
+            (image.data[i + c] * originalAlpha * (1 - mix) + channels[c] / 16 * mix) / resultAlpha : 0;
+        }
+        image.data[i + 3] = resultAlpha;
+      }
+      ctx.putImageData(image, 0, 0);
+      return out;
     }
 
     function update(next) {
@@ -283,43 +327,11 @@
         rebuildSource();
       },
       toCanvas(antiAliasStrength) {
-        const out = doc.createElement('canvas');
-        out.width = outW;
-        out.height = outH;
-        if (source) {
-          const ctx = out.getContext('2d');
-          const r = sourceRect(view, ...geometryArgs());
-          const value = antiAliasStrength === undefined ? 100 : Number(antiAliasStrength);
-          const strength = Number.isFinite(value) ? clamp(value, 0, 100) : 100;
-          function render(canvas, smoothing) {
-            const context = canvas.getContext('2d');
-            context.imageSmoothingEnabled = smoothing;
-            if (smoothing) context.imageSmoothingQuality = 'high';
-            context.drawImage(source, r.sx, r.sy, r.sw, r.sh, 0, 0, outW, outH);
-          }
-          if (strength === 0 || strength === 100) {
-            render(out, strength === 100);
-          } else {
-            const nearest = doc.createElement('canvas');
-            nearest.width = outW;
-            nearest.height = outH;
-            const smoothed = doc.createElement('canvas');
-            smoothed.width = outW;
-            smoothed.height = outH;
-            render(nearest, false);
-            render(smoothed, true);
-            const nearestContext = nearest.getContext('2d');
-            const smoothedContext = smoothed.getContext('2d');
-            const nearestPixels = nearestContext.getImageData(0, 0, outW, outH).data;
-            const smoothedPixels = smoothedContext.getImageData(0, 0, outW, outH).data;
-            const image = ctx.createImageData(outW, outH);
-            for (let i = 0; i < image.data.length; i++) {
-              image.data[i] = Math.round(nearestPixels[i] + (smoothedPixels[i] - nearestPixels[i]) * strength / 100);
-            }
-            ctx.putImageData(image, 0, 0);
-          }
-        }
-        return out;
+        return renderOutput(antiAliasStrength === undefined ? 0 : antiAliasStrength);
+      },
+      setAntiAliasStrength(strength) {
+        previewStrength = strength;
+        draw();
       },
       hasImage() {
         return source !== null;

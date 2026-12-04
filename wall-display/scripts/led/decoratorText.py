@@ -13,7 +13,7 @@ class DecoratorText:
     setupSteps = 20
     step = 0
 
-    def __init__(self, text, sampleImg, colorBg = (255,255,255), colorFg = (0,0,0), literal=False, loop=False, size=15):
+    def __init__(self, text, sampleImg, colorBg = (255,255,255), colorFg = (0,0,0), literal=False, loop=False, size=15, barVisible=True):
         if not literal and text == "[date]":
             today = datetime.today()
             text = self.weekdays[today.weekday()] + ", der " + str(today.day) + ". " + self.months[today.month - 1] + " " + str(today.year)
@@ -28,21 +28,25 @@ class DecoratorText:
         self.stepTotal = 2 * self.setupSteps + 127 + self.textSize
         self.colorBg = colorBg
         self.colorFg = colorFg
+        self.barVisible = barVisible
 
     def decorate(self, img):
         draw = ImageDraw.Draw(img)
         if self.step < self.setupSteps:
             sy = self.step - self.setupSteps
-            draw.rectangle([(0,self.barTop-sy), (127,63-sy)], fill=self.colorBg)
+            if self.barVisible:
+                draw.rectangle([(0,self.barTop-sy), (127,63-sy)], fill=self.colorBg)
         elif self.step < self.stepTotal - self.setupSteps:
-            draw.rectangle([(0,self.barTop), (127,63)], fill=self.colorBg)
+            if self.barVisible:
+                draw.rectangle([(0,self.barTop), (127,63)], fill=self.colorBg)
             tx = 127 + self.setupSteps - self.step
             draw.text((tx,self.barTop-1), self.text, self.colorFg, font=self.sfont)
             if self.loop and self.step + 1 >= self.stepTotal - self.setupSteps:
                 self.step = self.setupSteps - 1
         else:
             sy = self.setupSteps + self.step - self.stepTotal
-            draw.rectangle([(0,self.barTop+sy), (127,63+sy)], fill=self.colorBg)
+            if self.barVisible:
+                draw.rectangle([(0,self.barTop+sy), (127,63+sy)], fill=self.colorBg)
             if self.step >= self.stepTotal:
                 return None
         self.step += 1

@@ -95,6 +95,40 @@ class MatrixControlTests(TLSFixture, unittest.TestCase):
         self.control.set_enabled(True)
         self.assertTrue(self.module.MatrixControl(self.root / "state.json").get_enabled())
 
+    def test_stop_clears_queued_messages_and_invalidates_active_without_changing_mode(self):
+        server = self.start_server()
+        self.control.enqueue("active")
+        self.control.enqueue("queued")
+        message, _, generation = self.control.next_message_state()
+        self.assertEqual(message, "active")
+        self.assertEqual(self.request(server, "POST", "/message/stop", {},
+                                      {"X-Display-Token": "wrong"})[0], 401)
+        self.assertEqual(self.request(server, "POST", "/message/stop", {"x": 1})[0], 400)
+        self.assertEqual(self.request(server, "POST", "/message/stop", {})[0], 200)
+        self.assertTrue(self.control.message_stopped(generation))
+        self.assertIsNone(self.control.next_message())
+        self.assertTrue(self.control.get_enabled())
+        self.control.enqueue("new")
+        self.assertEqual(self.control.next_message_state()[0], "new")
+
+    def test_authenticated_reset_requests_nonblocking_system_reboot(self):
+        server = self.start_server()
+        command = ["/usr/bin/systemctl", "reboot", "--no-block"]
+        with patch("subprocess.run") as reboot:
+            status, payload = self.request(server, "POST", "/reset", {})
+            self.assertEqual(status, 202)
+            self.assertEqual(payload, {"rebooting": True})
+            reboot.assert_called_once_with(command, check=True, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            self.assertEqual(self.request(server, "POST", "/reset", {},
+                                          {"X-Display-Token": "wrong"})[0], 401)
+            self.assertEqual(self.request(server, "POST", "/reset", {"enabled": False})[0], 400)
+            self.assertEqual(reboot.call_count, 1, "invalid requests must not invoke reboot")
+            reboot.side_effect = OSError("command unavailable")
+            status, payload = self.request(server, "POST", "/reset", {})
+            self.assertEqual(status, 500)
+            self.assertEqual(payload, {"error": "unable to restart display"})
+
     def test_failed_persistence_does_not_change_live_mode(self):
         with patch.object(self.module.os, "replace", side_effect=OSError("disk error")):
             with self.assertRaises(OSError):
@@ -327,6 +361,24 @@ class MatrixControlTests(TLSFixture, unittest.TestCase):
                 pac.run()
         self.assertEqual(len([frame for frame in frames if "Loop" in frame]), 30)
         self.assertEqual(frames[0], ["white", "Loop", "black"])
+        for looping in (False, True):
+            frames.clear()
+            self.control.enqueue("stop me", loop=looping)
+            pac = pac_module.PacMan(control=self.control)
+            count = []
+            def stop_after_one(seconds):
+                count.append(1)
+                if len(count) == 1:
+                    self.control.enqueue("discard")
+                    self.control.stop_messages()
+                if len(count) == 3:
+                    pac.close()
+            with patch.object(pac, "_PacMan__DrawScene") as scene:
+                with patch.object(pac_module.time, "sleep", side_effect=stop_after_one):
+                    pac.run()
+            self.assertEqual(sum("stop me" in frame for frame in frames), 1)
+            self.assertFalse(any("discard" in frame for frame in frames))
+            self.assertEqual(scene.call_count, 2)
         frames.clear()
         self.control.enqueue("Loop", loop=True)
         self.control.set_enabled(False)
