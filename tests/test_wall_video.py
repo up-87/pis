@@ -158,6 +158,204 @@ class WallVideoTests(TLSFixture, unittest.TestCase):
         self.control.clean_temp()
         self.assertEqual(list((self.root / "run").iterdir()), [])
 
+    # --- video state ---------------------------------------------------
+
+    def play_once(self):
+        self.control.play_clip_bytes(CLIP, False)
+        return self.control.current_video()
+
+    def test_play_clip_sets_request_and_clears_picture(self):
+        self.control.show_picture(THUMB, None)
+        self.control.play_clip_bytes(CLIP, True)
+        request = self.control.current_video()
+        self.assertIsNone(self.control.current_picture())
+        self.assertEqual((request.loop, request.source, request.forced_format, request.delete_after),
+                         (True, "clip", "matroska", True))
+        self.assertEqual(Path(request.target).read_bytes(), CLIP)
+        self.assertEqual(self.control.video_status(),
+                         {"state": "playing", "loop": True, "source": "clip"})
+        saved = self.control.clip_save(CLIP, THUMB)
+        self.control.play_clip(saved, False)
+        request = self.control.current_video()
+        self.assertEqual((request.target, request.delete_after),
+                         (str(self.root / "clips" / (saved + ".mkv")), False))
+        with self.assertRaises(KeyError):
+            self.control.play_clip("0123456789abcdef", False)
+        with self.assertRaises(ValueError):
+            self.control.play_clip_bytes(CLIP, 1)
+
+    def test_set_enabled_show_picture_stop_video_end_video(self):
+        for end in (lambda: self.control.set_enabled(True),
+                    lambda: self.control.set_enabled(False),
+                    lambda: self.control.show_picture(THUMB, 5),
+                    self.control.stop_video,
+                    lambda: self.control.play_clip_bytes(CLIP, False)):
+            request = self.play_once()
+            end()
+            self.assertTrue(self.control.video_should_stop(request.token))
+            current = self.control.current_video()
+            self.assertTrue(current is None or current.token != request.token)
+
+    def test_brightness_and_gallery_delete_do_not_end_video(self):
+        saved = self.control.clip_save(CLIP, THUMB)
+        self.control.play_clip(saved, False)
+        request = self.control.current_video()
+        self.control.set_brightness(50)
+        self.control.gallery_delete(saved)
+        self.assertFalse(self.control.video_should_stop(request.token))
+        self.assertIs(self.control.current_video(), request)
+
+    def test_delete_clip_while_playing_keeps_request(self):
+        saved = self.control.clip_save(CLIP, THUMB)
+        self.control.play_clip(saved, True)
+        request = self.control.current_video()
+        self.control.gallery_delete(saved)
+        self.assertIs(self.control.current_video(), request)
+        self.control.video_ended(request.token)
+        self.assertIsNone(self.control.video_error())
+
+    def test_once_video_holds_messages(self):
+        request = self.play_once()
+        self.assertTrue(self.control.enqueue("hello"))
+        self.assertIsNone(self.control.next_message())
+        self.assertFalse(self.control.video_should_stop(request.token))
+        self.control.video_ended(request.token)
+        self.assertEqual(self.control.next_message(), "hello")
+
+    def test_loop_video_ends_on_message(self):
+        self.control.play_clip_bytes(CLIP, True)
+        request = self.control.current_video()
+        self.assertFalse(self.control.video_should_stop(request.token))
+        self.control.enqueue("hi")
+        self.assertTrue(self.control.video_should_stop(request.token))
+        self.control.video_ended(request.token)
+        self.assertIsNone(self.control.current_video())
+        self.assertEqual(self.control.next_message(), "hi")
+
+    def test_video_ended_removes_unsaved_temp_file(self):
+        request = self.play_once()
+        self.control.video_ended(request.token)
+        self.assertFalse(Path(request.target).exists())
+        self.assertIsNone(self.control.video_status())
+        saved = self.control.clip_save(CLIP, THUMB)
+        self.control.play_clip(saved, False)
+        request = self.control.current_video()
+        self.control.video_ended(request.token)
+        self.assertTrue(Path(request.target).exists())
+
+    def test_replaced_unplayed_clip_is_removed(self):
+        self.control.play_clip_bytes(CLIP, False)
+        first = list((self.root / "run").iterdir())
+        self.control.play_clip_bytes(CLIP, False)
+        second = list((self.root / "run").iterdir())
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertNotEqual(first, second)
+
+    def test_video_ended_with_error_sets_video_error(self):
+        request = self.play_once()
+        self.control.video_ended(request.token, "Video could not be played")
+        self.assertEqual(self.control.video_error(), "Video could not be played")
+        self.play_once()
+        self.assertIsNone(self.control.video_error())
+
+    def test_stale_token_is_ignored(self):
+        old = self.play_once()
+        new = self.play_once()
+        self.control.video_ended(old.token, "Video could not be played")
+        self.assertIs(self.control.current_video(), new)
+        self.assertIsNone(self.control.video_error())
+        self.control.video_ended(12345)
+
+    # --- YouTube resolution --------------------------------------------
+
+    def test_play_youtube_resolves_in_background(self):
+        self.control.play_youtube("https://youtu.be/" + VIDEO_ID, True)
+        self.control.resolver_thread.join(5)
+        request = self.control.current_video()
+        self.assertEqual(self.resolved, [VIDEO_ID])
+        self.assertEqual((request.target, request.loop, request.source, request.forced_format),
+                         ("https://media.example/" + VIDEO_ID, True, "youtube", None))
+        with self.assertRaises(ValueError):
+            self.control.play_youtube("https://example.com/x", True)
+
+    def test_youtube_status_is_starting_while_resolving(self):
+        gate = threading.Event()
+
+        def slow(video_id):
+            gate.wait(5)
+            return "https://media.example/x"
+        self.control = self.make_control(slow)
+        self.control.play_youtube("https://youtu.be/" + VIDEO_ID, False)
+        self.assertEqual(self.control.video_status(),
+                         {"state": "starting", "loop": False, "source": "youtube"})
+        self.assertIsNone(self.control.current_video())
+        gate.set()
+        self.control.resolver_thread.join(5)
+        self.assertEqual(self.control.video_status()["state"], "playing")
+
+    def test_newer_request_supersedes_resolving_youtube(self):
+        gate = threading.Event()
+
+        def slow(video_id):
+            gate.wait(5)
+            return "https://media.example/late"
+        self.control = self.make_control(slow)
+        self.control.play_youtube("https://youtu.be/" + VIDEO_ID, False)
+        self.control.play_clip_bytes(CLIP, False)
+        clip = self.control.current_video()
+        gate.set()
+        self.control.resolver_thread.join(5)
+        self.assertIs(self.control.current_video(), clip)
+        self.control.stop_video()
+        self.control.play_youtube("https://youtu.be/" + VIDEO_ID, False)
+        self.control.stop_video()
+        self.assertIsNone(self.control.video_status())
+
+    def test_resolve_youtube_argv(self):
+        calls = []
+
+        def runner(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, "https://r1.example/v?x=1\nhttps://other\n", "")
+        url = self.wall.resolve_youtube(VIDEO_ID, runner=runner)
+        self.assertEqual(url, "https://r1.example/v?x=1")
+        argv, kwargs = calls[0]
+        self.assertEqual(argv, [self.wall.YTDLP, "--no-config", "--no-playlist", "--no-cache-dir",
+                                "-g", "-f", self.wall.YTDLP_FORMAT, "--",
+                                "https://www.youtube.com/watch?v=" + VIDEO_ID])
+        self.assertEqual(self.wall.YTDLP, "/usr/local/bin/yt-dlp")
+        self.assertEqual((kwargs["user"], kwargs["group"], kwargs["timeout"]), ("daemon", "daemon", 30))
+        self.assertEqual(kwargs["env"], {"HOME": "/nonexistent", "PATH": "/usr/bin:/bin"})
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        with self.assertRaises(ValueError):
+            self.wall.resolve_youtube("--exec=x", runner=runner)
+
+    def test_resolver_failure_sets_error_and_no_video(self):
+        def timeout(argv, **kwargs):
+            raise subprocess.TimeoutExpired(argv, 30)
+
+        def missing(argv, **kwargs):
+            raise FileNotFoundError(argv[0])
+
+        def failed(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 1, "", "ERROR: private video")
+
+        def no_url(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, "file:///etc/passwd\n", "")
+        for runner in (timeout, missing, failed, no_url):
+            self.control = self.make_control(
+                lambda video_id, runner=runner: self.wall.resolve_youtube(video_id, runner=runner))
+            self.control.play_youtube("https://youtu.be/" + VIDEO_ID, True)
+            self.control.resolver_thread.join(5)
+            self.assertIsNone(self.control.current_video(), runner.__name__)
+            self.assertIsNone(self.control.video_status(), runner.__name__)
+            self.assertEqual(self.control.video_error(), "YouTube link could not be played")
+
+    def test_default_resolver_is_resolve_youtube(self):
+        control = self.wall.WallControl(self.root / "other.json")
+        self.assertIs(control.youtube_resolver, self.wall.resolve_youtube)
+
 
 if __name__ == "__main__":
     unittest.main()

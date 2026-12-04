@@ -9,6 +9,7 @@ import secrets
 import socket
 import ssl
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -74,6 +75,39 @@ def parse_youtube_id(url):
     return candidate
 
 
+YTDLP = "/usr/local/bin/yt-dlp"
+YTDLP_FORMAT = "bv*[height<=360][vcodec^=avc1]/bv*[height<=360]/worst[height>=144]"
+YOUTUBE_ERROR = "YouTube link could not be played"
+
+
+def resolve_youtube(video_id, runner=subprocess.run):
+    if not isinstance(video_id, str) or not _YOUTUBE_ID.fullmatch(video_id):
+        raise ValueError("invalid YouTube id")
+    argv = [YTDLP, "--no-config", "--no-playlist", "--no-cache-dir", "-g", "-f", YTDLP_FORMAT,
+            "--", "https://www.youtube.com/watch?v=" + video_id]
+    try:
+        result = runner(argv, user="daemon", group="daemon", timeout=30, cwd="/",
+                        env={"HOME": "/nonexistent", "PATH": "/usr/bin:/bin"},
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("yt-dlp failed")
+    lines = result.stdout.splitlines() if result.returncode == 0 else []
+    if not lines or not lines[0].startswith("https://"):
+        raise ValueError("yt-dlp failed")
+    return lines[0]
+
+
+class VideoRequest:
+    def __init__(self, token, target, loop, source, forced_format, delete_after):
+        self.token = token
+        self.target = target
+        self.loop = loop
+        self.source = source
+        self.forced_format = forced_format
+        self.delete_after = delete_after
+        self.started = False
+
+
 def _valid_brightness(value):
     return type(value) is int and 1 <= value <= 100
 
@@ -89,7 +123,13 @@ class WallControl:
         self.temp_dir = (Path(temp_dir) if temp_dir is not None
                          else self.state_path.parent / "wall-video-tmp")
         self.video_gid = video_gid
-        self.youtube_resolver = youtube_resolver
+        self.youtube_resolver = youtube_resolver or resolve_youtube
+        self.video = None
+        self.video_requests = {}
+        self.video_token = 0
+        self.youtube_pending = None
+        self.last_video_error = None
+        self.resolver_thread = None
         self.lock = threading.Lock()
         self.gallery_lock = threading.Lock()  # disk IO stays off the display loop's lock
         self.messages = queue.Queue(maxsize=queue_size)
@@ -132,6 +172,7 @@ class WallControl:
             self.enabled = enabled
             self.picture = None
             self.picture_deadline = None
+            self._end_video()
 
     def get_brightness(self):
         with self.lock:
@@ -147,6 +188,7 @@ class WallControl:
     def show_picture(self, pixels, seconds):
         check_picture(pixels, seconds)
         with self.lock:
+            self._end_video()
             self.picture = pixels
             self.picture_deadline = None if seconds is None else time.monotonic() + seconds
 
@@ -319,6 +361,114 @@ class WallControl:
             if path.is_file() or path.is_symlink():
                 path.unlink()
 
+    def _end_video(self):
+        # Caller holds self.lock. A request the display never picked up is
+        # dropped here; a started one is cleaned up by video_ended().
+        self.youtube_pending = None
+        self.last_video_error = None
+        request, self.video = self.video, None
+        if request is not None and not request.started:
+            self.video_requests.pop(request.token, None)
+            self._remove_temp(request)
+
+    @staticmethod
+    def _remove_temp(request):
+        if request.delete_after:
+            try:
+                os.unlink(request.target)
+            except FileNotFoundError:
+                pass
+
+    def _start_video(self, target, loop, source, forced_format, delete_after):
+        with self.lock:
+            self._end_video()
+            self.picture = None
+            self.picture_deadline = None
+            self.video_token += 1
+            request = VideoRequest(self.video_token, str(target), loop, source,
+                                   forced_format, delete_after)
+            self.video = request
+            self.video_requests[request.token] = request
+
+    def play_clip_bytes(self, clip, loop):
+        if type(loop) is not bool:
+            raise ValueError("loop must be a boolean")
+        path = self.clip_temp(clip)
+        self._start_video(path, loop, "clip", "matroska", True)
+
+    def play_clip(self, clip_id, loop):
+        if type(loop) is not bool:
+            raise ValueError("loop must be a boolean")
+        self._start_video(self.clip_path(clip_id), loop, "clip", "matroska", False)
+
+    def play_youtube(self, url, loop):
+        if type(loop) is not bool:
+            raise ValueError("loop must be a boolean")
+        video_id = parse_youtube_id(url)
+        with self.lock:
+            self._end_video()
+            self.picture = None
+            self.picture_deadline = None
+            self.video_token += 1
+            token = self.video_token
+            self.youtube_pending = (token, loop)
+        thread = threading.Thread(target=self._resolve, args=(token, video_id, loop), daemon=True)
+        self.resolver_thread = thread
+        thread.start()
+
+    def _resolve(self, token, video_id, loop):
+        try:
+            url = self.youtube_resolver(video_id)
+        except Exception:
+            url = None
+        with self.lock:
+            if self.youtube_pending is None or self.youtube_pending[0] != token:
+                return
+            self.youtube_pending = None
+            if url is None:
+                self.last_video_error = YOUTUBE_ERROR
+                return
+            request = VideoRequest(token, url, loop, "youtube", None, False)
+            self.video = request
+            self.video_requests[token] = request
+
+    def current_video(self):
+        with self.lock:
+            if self.video is not None:
+                self.video.started = True
+            return self.video
+
+    def video_should_stop(self, token):
+        with self.lock:
+            return (self.video is None or self.video.token != token
+                    or (self.video.loop and not self.messages.empty()))
+
+    def video_ended(self, token, error=None):
+        with self.lock:
+            request = self.video_requests.pop(token, None)
+            if request is None:
+                return
+            if self.video is request:
+                self.video = None
+                self.last_video_error = error
+            self._remove_temp(request)
+
+    def stop_video(self):
+        with self.lock:
+            self._end_video()
+
+    def video_status(self):
+        with self.lock:
+            if self.video is not None:
+                return {"state": "playing", "loop": self.video.loop, "source": self.video.source}
+            if self.youtube_pending is not None:
+                return {"state": "starting", "loop": self.youtube_pending[1], "source": "youtube"}
+            return None
+
+    def video_error(self):
+        with self.lock:
+            return self.last_video_error
+
     def enqueue(self, text):
         if (not isinstance(text, str) or not text.strip() or len(text) > 200
                 or not text.isprintable()):
@@ -330,6 +480,9 @@ class WallControl:
             return False
 
     def next_message(self):
+        with self.lock:
+            if self.video is not None and not self.video.loop:
+                return None
         try:
             return self.messages.get_nowait()
         except queue.Empty:
