@@ -231,6 +231,7 @@
     frame.addEventListener('pointermove', onPointerMove);
     frame.addEventListener('pointerup', onPointerUp);
     frame.addEventListener('pointercancel', onPointerUp);
+    frame.addEventListener('lostpointercapture', onPointerUp);
     frame.addEventListener('wheel', onWheel, {passive: false});
     slider.addEventListener('input', onSlider);
     const resizeObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(draw) : null;

@@ -38,3 +38,42 @@ assert.ok(Math.abs((rb.sx + 0.25 * rb.sw) - (ra.sx + 0.25 * ra.sw)) < 1e-9);
 assert.strictEqual(after.zoom, 2);
 
 console.log('Image crop geometry: OK');
+
+// Minimal fake DOM to drive pointer handling.
+function fakeElement() {
+  const listeners = {};
+  const draws = [];
+  return {
+    style: {}, listeners, draws, width: 0, height: 0, clientWidth: 256,
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    removeEventListener() {}, setAttribute() {}, remove() {}, setPointerCapture() {},
+    getBoundingClientRect: () => ({left: 0, top: 0, width: 256, height: 128}),
+    getContext: () => ({clearRect() {}, translate() {}, rotate() {},
+                        drawImage(...args) { draws.push(args); }})
+  };
+}
+const created = [];
+const doc = {
+  getElementById: () => null,
+  head: {appendChild() {}},
+  createElement: () => { const e = fakeElement(); created.push(e); return e; }
+};
+global.createImageBitmap = async () => ({width: 400, height: 400});
+const dispatch = (target, type, event) => (target.listeners[type] || []).forEach(fn => fn(
+  Object.assign({preventDefault() {}}, event)));
+
+(async () => {
+  const instance = crop.create({ownerDocument: doc, append() {}}, {width: 128, height: 64});
+  const frame = created[1];
+  await instance.load({});
+  const sy = () => { const out = instance.toCanvas(); return out.draws[0][2]; };
+  assert.strictEqual(sy(), 100);
+  // Capture lost without pointerup (e.g. the frame was hidden mid-drag).
+  dispatch(frame, 'pointerdown', {pointerId: 1, clientX: 100, clientY: 50});
+  dispatch(frame, 'lostpointercapture', {pointerId: 1});
+  // The next one-finger drag must pan, not be treated as a pinch.
+  dispatch(frame, 'pointerdown', {pointerId: 2, clientX: 100, clientY: 50});
+  dispatch(frame, 'pointermove', {pointerId: 2, clientX: 100, clientY: 90});
+  assert.strictEqual(sy(), 37.5);
+  console.log('Image crop pointers: OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });
