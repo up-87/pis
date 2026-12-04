@@ -356,6 +356,130 @@ class WallVideoTests(TLSFixture, unittest.TestCase):
         control = self.wall.WallControl(self.root / "other.json")
         self.assertIs(control.youtube_resolver, self.wall.resolve_youtube)
 
+    # --- HTTP ----------------------------------------------------------
+
+    def clip_body(self, **overrides):
+        body = {"clip": base64.b64encode(CLIP).decode(), "thumb": base64.b64encode(THUMB).decode(),
+                "loop": False, "save": False}
+        body.update(overrides)
+        return body
+
+    def post(self, server, path, body):
+        status, raw, _ = self.request(server, "POST", path, body)
+        return status, json.loads(raw)
+
+    def test_video_clip_endpoint_plays_and_saves(self):
+        server = self.start_wall()
+        self.assertEqual(self.post(server, "/api/wall/video", self.clip_body(loop=True)),
+                         (200, {"video": "playing", "loop": True, "saved": None}))
+        self.assertTrue(self.control.current_video().delete_after)
+        status, result = self.post(server, "/api/wall/video", self.clip_body(save=True))
+        self.assertEqual(status, 200)
+        self.assertRegex(result["saved"], r"^[0-9a-f]{16}$")
+        self.assertFalse(self.control.current_video().delete_after)
+
+    def test_full_clip_gallery_is_409_and_plays_nothing(self):
+        server = self.start_wall()
+        for _ in range(self.wall.CLIP_LIMIT):
+            self.control.clip_save(CLIP, THUMB)
+        self.assertEqual(self.post(server, "/api/wall/video", self.clip_body(save=True)),
+                         (409, {"error": "gallery full"}))
+        self.assertIsNone(self.control.current_video())
+
+    def test_video_gallery_and_youtube_forms(self):
+        server = self.start_wall()
+        saved = self.control.clip_save(CLIP, THUMB)
+        self.assertEqual(self.post(server, "/api/wall/video", {"gallery": saved, "loop": True}),
+                         (200, {"video": "playing", "loop": True}))
+        status, _ = self.post(server, "/api/wall/video", {"gallery": "0123456789abcdef", "loop": True})
+        self.assertEqual(status, 404)
+        status, _ = self.post(server, "/api/wall/video", {"gallery": "../x", "loop": True})
+        self.assertEqual(status, 404)
+        self.assertEqual(self.post(server, "/api/wall/video",
+                                   {"youtube": "https://youtu.be/" + VIDEO_ID, "loop": False}),
+                         (202, {"video": "starting"}))
+        self.control.resolver_thread.join(5)
+        self.assertEqual(self.control.current_video().source, "youtube")
+        status, _ = self.post(server, "/api/wall/video", {"youtube": "https://evil.com/x", "loop": False})
+        self.assertEqual(status, 400)
+
+    def test_video_requests_are_validated(self):
+        server = self.start_wall()
+        bad = [self.clip_body(loop=1), self.clip_body(save="yes"), self.clip_body(extra=1),
+               self.clip_body(clip="!!!"), self.clip_body(clip=base64.b64encode(b"RIFF1234").decode()),
+               self.clip_body(thumb=base64.b64encode(b"short").decode()), self.clip_body(clip=5),
+               {"gallery": "0123456789abcdef"}, {"youtube": "https://youtu.be/" + VIDEO_ID},
+               {"youtube": "https://youtu.be/" + VIDEO_ID, "gallery": "0123456789abcdef", "loop": True},
+               {}, []]
+        for body in bad:
+            status, _ = self.post(server, "/api/wall/video", body)
+            self.assertEqual(status, 400, body)
+        self.assertIsNone(self.control.current_video())
+
+    def declared_length_status(self, server, path, length):
+        conn = self.https_connection(server)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", path)
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(length))
+        conn.endheaders()
+        return conn.getresponse().status
+
+    def test_video_body_limits(self):
+        server = self.start_wall()
+        limit = self.wall.MAX_VIDEO_BODY
+        self.assertEqual(self.declared_length_status(server, "/api/wall/video", limit + 1), 413)
+        self.assertEqual(self.declared_length_status(server, "/api/wall/video/stop", 4097), 413)
+        self.assertEqual(self.declared_length_status(server, "/api/wall/message", limit), 413)
+        status, _, _ = self.request(server, "POST", "/api/wall/video",
+                                    self.clip_body(clip="A" * (limit - 200000)))
+        self.assertEqual(status, 400)
+        status, _, _ = self.request(server, "POST", "/api/wall/video/stop", {"x": "a" * 5000})
+        self.assertEqual(status, 413)
+        status, _, _ = self.request(server, "POST", "/api/wall/picture",
+                                    {"pixels": "A" * 41000, "seconds": 5, "save": False})
+        self.assertEqual(status, 413)
+
+    def test_video_stop_endpoint(self):
+        server = self.start_wall()
+        self.control.play_clip_bytes(CLIP, True)
+        self.assertEqual(self.post(server, "/api/wall/video/stop", {}), (200, {"video": None}))
+        self.assertIsNone(self.control.current_video())
+        status, _ = self.post(server, "/api/wall/video/stop", {"now": True})
+        self.assertEqual(status, 400)
+
+    def test_status_reports_video_and_error(self):
+        server = self.start_wall()
+        status, raw, _ = self.request(server, "GET", "/api/wall/status")
+        self.assertEqual(json.loads(raw), {"enabled": True, "brightness": 20,
+                                           "video": None, "videoError": None})
+        self.control.play_clip_bytes(CLIP, False)
+        request = self.control.current_video()
+        status, raw, _ = self.request(server, "GET", "/api/wall/status")
+        self.assertEqual(json.loads(raw)["video"], {"state": "playing", "loop": False, "source": "clip"})
+        self.control.video_ended(request.token, "Video could not be played")
+        status, raw, _ = self.request(server, "GET", "/api/wall/status")
+        self.assertEqual(json.loads(raw)["videoError"], "Video could not be played")
+
+    def test_gallery_lists_items_with_types(self):
+        server = self.start_wall()
+        picture = self.control.gallery_save(THUMB)
+        clip = self.control.clip_save(CLIP, THUMB)
+        os.utime(self.root / "wall-gallery" / (picture + ".rgb"), (5, 5))
+        status, raw, _ = self.request(server, "GET", "/api/wall/gallery")
+        self.assertEqual(json.loads(raw), {"pictures": [picture], "items": [
+            {"id": clip, "type": "clip"}, {"id": picture, "type": "picture"}]})
+        status, raw, _ = self.request(server, "GET", "/api/wall/gallery/" + clip)
+        self.assertEqual((status, base64.b64decode(json.loads(raw)["pixels"])), (200, THUMB))
+        self.assertEqual(self.post(server, "/api/wall/gallery/delete", {"id": clip}),
+                         (200, {"deleted": True}))
+
+    def test_matrix_has_no_video(self):
+        server = self.start_wall()
+        for path in ("/api/matrix/video", "/api/matrix/video/stop"):
+            status, _ = self.post(server, path, {})
+            self.assertEqual(status, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

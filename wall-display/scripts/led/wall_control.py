@@ -643,9 +643,11 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, script, "text/javascript; charset=utf-8")
         elif self.path == "/api/wall/status":
             control = self.server.control
-            self._reply(200, {"enabled": control.get_enabled(), "brightness": control.get_brightness()})
+            self._reply(200, {"enabled": control.get_enabled(), "brightness": control.get_brightness(),
+                              "video": control.video_status(), "videoError": control.video_error()})
         elif self.path == "/api/wall/gallery":
-            self._reply(200, {"pictures": self.server.control.gallery_list()})
+            control = self.server.control
+            self._reply(200, {"pictures": control.gallery_list(), "items": control.gallery_items()})
         elif re.fullmatch(r"/api/wall/gallery/[0-9a-f]{16}", self.path):
             try:
                 pixels = self.server.control.gallery_load(self.path.rsplit("/", 1)[1])
@@ -664,6 +666,7 @@ class _Handler(BaseHTTPRequestHandler):
         paths = {"/api/wall/mode": ("wall", "mode"), "/api/wall/message": ("wall", "message"),
                  "/api/wall/picture": ("wall", "picture"), "/api/wall/brightness": ("wall", "brightness"),
                  "/api/wall/gallery/delete": ("wall", "gallery_delete"),
+                 "/api/wall/video": ("wall", "video"), "/api/wall/video/stop": ("wall", "video_stop"),
                  "/api/matrix/mode": ("matrix", "mode"), "/api/matrix/message": ("matrix", "message")}
         if self.path not in paths:
             self._reply(404, {"error": "not found"})
@@ -675,7 +678,8 @@ class _Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", ""))
             if length < 0:
                 raise ValueError("content length")
-            if length > (MAX_PICTURE_BODY if action == "picture" else MAX_BODY):
+            limits = {"picture": MAX_PICTURE_BODY, "video": MAX_VIDEO_BODY}
+            if length > limits.get(action, MAX_BODY):
                 self._reply(413, {"error": "request too large"})
                 return
             body = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -702,6 +706,13 @@ class _Handler(BaseHTTPRequestHandler):
                 self._reply(200, {"brightness": self.server.control.get_brightness()})
             elif action == "picture":
                 self._post_picture(body)
+            elif action == "video":
+                self._post_video(body)
+            elif action == "video_stop":
+                if body:
+                    raise ValueError("invalid stop")
+                self.server.control.stop_video()
+                self._reply(200, {"video": None})
             else:
                 if set(body) != {"id"}:
                     raise ValueError("invalid delete")
@@ -746,6 +757,44 @@ class _Handler(BaseHTTPRequestHandler):
             self._reply(200, {"picture": True, "seconds": seconds})
         else:
             raise ValueError("invalid picture")
+
+    def _post_video(self, body):
+        control = self.server.control
+        loop = body.get("loop")
+        if type(loop) is not bool:
+            raise ValueError("invalid video")
+        if set(body) == {"clip", "thumb", "loop", "save"}:
+            if (not isinstance(body["clip"], str) or not isinstance(body["thumb"], str)
+                    or type(body["save"]) is not bool):
+                raise ValueError("invalid video")
+            clip = base64.b64decode(body["clip"].encode("ascii"), validate=True)
+            thumb = base64.b64decode(body["thumb"].encode("ascii"), validate=True)
+            check_clip(clip)
+            if len(thumb) != PICTURE_BYTES:
+                raise ValueError("invalid thumbnail")
+            saved = None
+            if body["save"]:
+                try:
+                    saved = control.clip_save(clip, thumb)
+                except GalleryFull:
+                    self._reply(409, {"error": "gallery full"})
+                    return
+                control.play_clip(saved, loop)
+            else:
+                control.play_clip_bytes(clip, loop)
+            self._reply(200, {"video": "playing", "loop": loop, "saved": saved})
+        elif set(body) == {"gallery", "loop"}:
+            try:
+                control.play_clip(body["gallery"], loop)
+            except KeyError:
+                self._reply(404, {"error": "not found"})
+                return
+            self._reply(200, {"video": "playing", "loop": loop})
+        elif set(body) == {"youtube", "loop"}:
+            control.play_youtube(body["youtube"], loop)
+            self._reply(202, {"video": "starting"})
+        else:
+            raise ValueError("invalid video")
 
 
 def start_server(control, config_path):

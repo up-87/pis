@@ -343,7 +343,8 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         saved = json.loads(raw)["saved"]
         self.assertEqual(self.control.gallery_list(), [saved])
         status, raw, _ = self.request(server, "GET", "/api/wall/gallery")
-        self.assertEqual((status, json.loads(raw)), (200, {"pictures": [saved]}))
+        self.assertEqual((status, json.loads(raw)),
+                         (200, {"pictures": [saved], "items": [{"id": saved, "type": "picture"}]}))
         status, raw, _ = self.request(server, "GET", "/api/wall/gallery/" + saved)
         self.assertEqual((status, json.loads(raw)), (200, {"pixels": PIX}))
         self.control.set_enabled(True)
@@ -416,7 +417,8 @@ class WallControlTests(TLSFixture, unittest.TestCase):
             status, _, _ = self.request(server, "POST", "/api/wall/brightness", bad)
             self.assertEqual(status, 400, bad)
         status, raw, _ = self.request(server, "GET", "/api/wall/status")
-        self.assertEqual(json.loads(raw), {"enabled": True, "brightness": 40})
+        self.assertEqual(json.loads(raw), {"enabled": True, "brightness": 40,
+                                           "video": None, "videoError": None})
 
     def test_matrix_has_no_picture_gallery_or_brightness(self):
         server = self.start_wall()
