@@ -10,6 +10,7 @@ from drawerUP87 import DrawerUP87
 from drawerYouTube import DrawerYouTube
 from drawerClock import DrawerClock
 from decoratorText import DecoratorText
+from pictureEffect import createEffect
 
 VIEWER = "/home/pi/rpi-rgb-led-matrix/utils/video-viewer"
 popen = subprocess.Popen
@@ -41,7 +42,9 @@ class UP87Matrix(ledbase.LedBase):
         self.textRevision = 0
         self.textGeneration = None
         self.pictureRaw = None
-        self.pictureImg = None
+        self.pictureEffectName = None
+        self.pictureEffect = None
+        self.pictureStep = 0
         self.brightness = None
         self.__run = True
 
@@ -85,13 +88,18 @@ class UP87Matrix(ledbase.LedBase):
             self.brightness = brightness
 
     def picture(self):
-        raw = self.control.current_picture() if self.control is not None else None
+        raw, effect = self.control.current_picture_state() if self.control is not None else (None, None)
         if raw is None:
+            self.pictureRaw = None
             return None
-        if raw is not self.pictureRaw:
-            self.pictureImg = Image.frombytes("RGB", (128, 64), raw)
+        if raw is not self.pictureRaw or effect != self.pictureEffectName:
+            self.pictureEffect = createEffect(effect, Image.frombytes("RGB", (128, 64), raw))
             self.pictureRaw = raw
-        return self.pictureImg.copy()
+            self.pictureEffectName = effect
+            self.pictureStep = 0
+        img = self.pictureEffect.frame(self.pictureStep)
+        self.pictureStep += 1
+        return img
 
     def nextElement(self, element, drawers):
         for offset in range(1, len(self.me) + 1):

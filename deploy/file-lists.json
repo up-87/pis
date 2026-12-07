@@ -30,6 +30,7 @@
         "ledbase.py",
         "matrixApp.py",
         "minimalclock.py",
+        "pictureEffect.py",
         "up87.py",
         "up87message.py",
         "up87message.sh",

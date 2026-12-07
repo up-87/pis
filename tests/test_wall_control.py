@@ -514,10 +514,36 @@ class WallControlTests(TLSFixture, unittest.TestCase):
                      {"pixels": PIX, "seconds": 5, "save": False, "gallery": "0" * 16},
                      {"gallery": "0" * 16, "seconds": 5, "save": False},
                      {"pixels": PIX, "seconds": 5, "save": "yes"},
-                     {"pixels": 5, "seconds": 5, "save": False}):
+                     {"pixels": 5, "seconds": 5, "save": False},
+                     {"pixels": PIX, "seconds": 5, "save": False, "effect": "sparkle"},
+                     {"pixels": PIX, "seconds": 5, "save": False, "effect": None},
+                     {"gallery": "0" * 16, "seconds": 5, "effect": 1}):
             status, _, _ = self.request(server, "POST", "/api/wall/picture", body)
             self.assertEqual(status, 400, body)
         self.assertIsNone(self.control.current_picture())
+
+    def test_picture_effect_is_shown_and_defaults_to_none(self):
+        pixels = bytes(self.wall.PICTURE_BYTES)
+        self.assertEqual(self.wall.PICTURE_EFFECTS, ("none", "scan", "shine", "glitch"))
+        with self.assertRaises(ValueError):
+            self.control.show_picture(pixels, 5, "sparkle")
+        self.assertEqual(self.control.current_picture_state(), (None, "none"))
+        self.control.show_picture(pixels, 5, "shine")
+        self.assertEqual(self.control.current_picture_state(), (pixels, "shine"))
+        self.control.show_picture(pixels, 5)
+        self.assertEqual(self.control.current_picture_state(), (pixels, "none"))
+        server = self.start_wall()
+        status, raw, _ = self.request(server, "POST", "/api/wall/picture",
+                                      {"pixels": PIX, "seconds": 30, "save": False, "effect": "scan"})
+        self.assertEqual((status, json.loads(raw)), (200, {"picture": True, "seconds": 30, "saved": None}))
+        self.assertEqual(self.control.current_picture_state(), (bytes(24576), "scan"))
+        status, raw, _ = self.request(server, "POST", "/api/wall/picture",
+                                      {"pixels": PIX, "seconds": None, "save": True})
+        saved = json.loads(raw)["saved"]
+        status, _, _ = self.request(server, "POST", "/api/wall/picture",
+                                    {"gallery": saved, "seconds": 5, "effect": "glitch"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.control.current_picture_state()[1], "glitch")
 
     def test_unknown_or_malformed_gallery_ids_are_404(self):
         server = self.start_wall()
@@ -747,6 +773,15 @@ class WallControlTests(TLSFixture, unittest.TestCase):
         decorator = types.ModuleType("decoratorText")
         decorator.DecoratorText = Decorator
         stubs["decoratorText"] = decorator
+
+        def create_effect(name, image):
+            rig.effects.append((name, image.raw))
+            return types.SimpleNamespace(frame=lambda step: rig.effect_steps.append(step) or image.copy())
+
+        effect = types.ModuleType("pictureEffect")
+        effect.createEffect = create_effect
+        stubs["pictureEffect"] = effect
+        rig.effects, rig.effect_steps = [], []
         spec = importlib.util.spec_from_file_location("up87_test", ROOT / "wall-display/scripts/led/up87.py")
         rig.module = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, stubs):
@@ -845,6 +880,23 @@ class WallControlTests(TLSFixture, unittest.TestCase):
             rig.run_frames(on_frame=expire)
         self.assertEqual([rig.is_picture(frame) for frame in rig.frames], [True, True, False, False])
         self.assertEqual(rig.background_calls, [0, 1])
+
+    def test_wall_picture_effect_runs_from_step_zero_for_each_picture(self):
+        rig = self._load_up87()
+        first, second = bytes(PICTURE_SIZE), bytes([1]) * PICTURE_SIZE
+        self.control.show_picture(first, None, "scan")
+
+        def replace(frame):
+            if frame == 2:
+                self.control.show_picture(first, None, "shine")
+            if frame == 3:
+                self.control.show_picture(second, None, "shine")
+
+        rig.run_frames(count=5, on_frame=replace)
+        self.assertEqual(rig.effects, [("scan", first), ("shine", first), ("shine", second)])
+        self.assertEqual(rig.effect_steps, [0, 1, 0, 0, 1])
+        self.assertEqual(rig.built, [first, first, second])
+        self.assertTrue(all(rig.is_picture(frame) for frame in rig.frames))
 
     def test_wall_returns_to_dark_after_picture_when_off(self):
         rig = self._load_up87()

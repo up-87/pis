@@ -649,7 +649,8 @@ class WallVideoTests(TLSFixture, unittest.TestCase):
         ledbase.LedBase = type("LedBase", (), {"__init__": lambda self, drop_privileges=True: None})
         ledbase.start = lambda app: calls.append("start")
         stubs = {**twc._fake_pil(), "ledbase": ledbase, "wall_control": wall_control,
-                 "decoratorText": types.SimpleNamespace(DecoratorText=object)}
+                 "decoratorText": types.SimpleNamespace(DecoratorText=object),
+                 "pictureEffect": types.SimpleNamespace(createEffect=None)}
         for module_name, class_name in (("drawerUP87", "DrawerUP87"), ("drawerYouTube", "DrawerYouTube"),
                                         ("drawerClock", "DrawerClock")):
             stubs[module_name] = types.SimpleNamespace(**{class_name: lambda: None})

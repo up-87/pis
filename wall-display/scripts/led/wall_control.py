@@ -24,6 +24,8 @@ MAX_VIDEO_BODY = 4456448
 PICTURE_BYTES = 128 * 64 * 3
 DEFAULT_BRIGHTNESS = 20
 MAX_PICTURE_SECONDS = 86400
+# Names match pictureEffect.EFFECTS, which renders them on the wall.
+PICTURE_EFFECTS = ("none", "scan", "shine", "glitch")
 
 
 GALLERY_LIMIT = 50
@@ -40,12 +42,14 @@ class GalleryFull(Exception):
     pass
 
 
-def check_picture(pixels, seconds):
+def check_picture(pixels, seconds, effect="none"):
     if type(pixels) is not bytes or len(pixels) != PICTURE_BYTES:
         raise ValueError("picture must be 128x64 RGB bytes")
     if seconds is not None and (type(seconds) is not int
                                 or not 1 <= seconds <= MAX_PICTURE_SECONDS):
         raise ValueError("seconds must be an integer from 1 to 86400 or null")
+    if not isinstance(effect, str) or effect not in PICTURE_EFFECTS:
+        raise ValueError("unknown picture effect")
 
 
 def check_clip(clip):
@@ -162,6 +166,7 @@ class WallControl:
         self.brightness = brightness
         self.drawers = drawers
         self.picture = None
+        self.picture_effect = "none"
         self.picture_deadline = None
 
     def _write_state(self, enabled, brightness, drawers):
@@ -215,19 +220,25 @@ class WallControl:
             self._write_state(self.enabled, self.brightness, drawers)
             self.drawers = drawers
 
-    def show_picture(self, pixels, seconds):
-        check_picture(pixels, seconds)
+    def show_picture(self, pixels, seconds, effect="none"):
+        check_picture(pixels, seconds, effect)
         with self.lock:
             self._end_video()
             self.picture = pixels
+            self.picture_effect = effect
             self.picture_deadline = None if seconds is None else time.monotonic() + seconds
 
     def current_picture(self):
+        return self.current_picture_state()[0]
+
+    def current_picture_state(self):
         with self.lock:
             if self.picture_deadline is not None and time.monotonic() >= self.picture_deadline:
                 self.picture = None
                 self.picture_deadline = None
-            return self.picture
+            if self.picture is None:
+                return None, "none"
+            return self.picture, self.picture_effect
 
     def _gallery_path(self, picture_id):
         if not isinstance(picture_id, str) or not re.fullmatch(r"[0-9a-f]{16}", picture_id):
@@ -829,11 +840,13 @@ class _Handler(BaseHTTPRequestHandler):
     def _post_picture(self, body):
         control = self.server.control
         seconds = body.get("seconds")
-        if set(body) == {"pixels", "seconds", "save"}:
+        effect = body.get("effect", "none")
+        fields = set(body) - {"effect"}
+        if fields == {"pixels", "seconds", "save"}:
             if not isinstance(body["pixels"], str) or type(body["save"]) is not bool:
                 raise ValueError("invalid picture")
             pixels = base64.b64decode(body["pixels"].encode("ascii"), validate=True)
-            check_picture(pixels, seconds)
+            check_picture(pixels, seconds, effect)
             saved = None
             if body["save"]:
                 try:
@@ -841,16 +854,16 @@ class _Handler(BaseHTTPRequestHandler):
                 except GalleryFull:
                     self._reply(409, {"error": "gallery full"})
                     return
-            control.show_picture(pixels, seconds)
+            control.show_picture(pixels, seconds, effect)
             self._reply(200, {"picture": True, "seconds": seconds, "saved": saved})
-        elif set(body) == {"gallery", "seconds"}:
-            check_picture(bytes(PICTURE_BYTES), seconds)
+        elif fields == {"gallery", "seconds"}:
+            check_picture(bytes(PICTURE_BYTES), seconds, effect)
             try:
                 pixels = control.gallery_load(body["gallery"])
             except KeyError:
                 self._reply(404, {"error": "not found"})
                 return
-            control.show_picture(pixels, seconds)
+            control.show_picture(pixels, seconds, effect)
             self._reply(200, {"picture": True, "seconds": seconds})
         else:
             raise ValueError("invalid picture")

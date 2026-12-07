@@ -108,6 +108,13 @@
           <output id="antialias-value" for="antialias-strength">100%</output>
         </div>
       </div>
+      <label for="picture-effect">Effect</label>
+      <select id="picture-effect">
+        <option value="none" selected>None</option>
+        <option value="scan">Scan (like the UP87 logo)</option>
+        <option value="shine">Shine</option>
+        <option value="glitch">Glitch</option>
+      </select>
       <label for="seconds">Show for (seconds)</label>
       <input id="seconds" type="number" min="1" max="86400" step="1" value="30">
       <label><input id="keep" type="checkbox">Keep until the next control</label>
@@ -377,11 +384,12 @@
         }
       }
       const shown = seconds === null ? 'Picture shown until the next control.' : 'Picture shown for ' + seconds + ' s.';
+      const effect = $('picture-effect').value;
       if (picked.kind === 'gallery') {
-        return send('/api/wall/picture', {gallery: picked.id, seconds}, () => shown);
+        return send('/api/wall/picture', {gallery: picked.id, seconds, effect}, () => shown);
       }
       const save = $('save').checked;
-      return send('/api/wall/picture', {pixels: toBase64(uploadCanvas()), seconds, save}, data => {
+      return send('/api/wall/picture', {pixels: toBase64(uploadCanvas()), seconds, save, effect}, data => {
         if (data.saved && !$('gallery').hidden) loadGallery();
         return shown + (data.saved ? ' Saved to gallery.' : '');
       });

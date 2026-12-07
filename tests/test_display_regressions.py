@@ -232,6 +232,7 @@ class DisplayRegressionTests(unittest.TestCase):
             "drawerYouTube": types.SimpleNamespace(DrawerYouTube=FakeDrawer),
             "drawerClock": types.SimpleNamespace(DrawerClock=FakeDrawer),
             "decoratorText": types.SimpleNamespace(DecoratorText=FakeDecoratorText),
+            "pictureEffect": types.SimpleNamespace(createEffect=None),
         }
         module = _load_module("test_controlled_up87", Path("wall-display/scripts/led/up87.py"), stubs)
         options = types.SimpleNamespace()

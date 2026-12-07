@@ -143,6 +143,7 @@ const context = {
   }
 };
 el('seconds').value = '30';
+el('picture-effect').value = 'none';
 el('antialias-strength').value = '0';
 el('bar-visible').checked = true;
 vm.runInNewContext(script, context);
@@ -372,11 +373,19 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(requests.length, requestsBeforeAntialias, 'strength adjustment does not send a request');
   el('seconds').value = '45';
   el('save').checked = true;
+  // Effects are offered as a select; None is the default.
+  for (const effect of ['none', 'scan', 'shine', 'glitch']) {
+    assert.ok(new RegExp('<option value="' + effect + '"').test(html), effect);
+  }
+  assert.ok(/<select id="picture-effect">\s*<option value="none" selected>/.test(html));
+  el('picture-effect').value = 'scan';
   await fire(el('show-picture'), 'click');
   assert.strictEqual(last().url, '/api/wall/picture');
   const sent = body(last());
   assert.strictEqual(crops[0].strengths[crops[0].strengths.length - 1], 40, 'the selected strength is used when sending');
-  assert.deepStrictEqual(Object.keys(sent).sort(), ['pixels', 'save', 'seconds']);
+  assert.deepStrictEqual(Object.keys(sent).sort(), ['effect', 'pixels', 'save', 'seconds']);
+  assert.strictEqual(sent.effect, 'scan');
+  el('picture-effect').value = 'none';
   assert.strictEqual(sent.seconds, 45);
   assert.strictEqual(sent.save, true);
   const raw = Buffer.from(sent.pixels, 'base64');
@@ -432,8 +441,10 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(el('crop-area').hidden, true, 'gallery pictures hide upload-only crop controls');
   assert.strictEqual(el('show-picture').disabled, false);
   el('seconds').value = '10';
+  el('picture-effect').value = 'glitch';
   await fire(el('show-picture'), 'click');
-  assert.deepStrictEqual(body(last()), {gallery: ids[0], seconds: 10});
+  assert.deepStrictEqual(body(last()), {gallery: ids[0], seconds: 10, effect: 'glitch'});
+  el('picture-effect').value = 'none';
   assert.strictEqual(el('result').textContent, 'Picture shown for 10 s.');
 
   // Tapping the selected tile again returns to the cropped upload.

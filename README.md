@@ -294,7 +294,13 @@ For the wall only, the page can also:
   reusable script); the wall receives exactly 128×64 RGB pixels. The picture
   shows for 1–86400 seconds or until the next control, replacing the normal
   rotation or the dark "off" screen; afterwards the wall returns to what it
-  showed before (the rotation resumes where it paused). Text messages scroll
+  showed before (the rotation resumes where it paused). An optional **Effect**
+  animates the picture on the wall (`pictureEffect.py`): **Scan** runs the
+  UP87 logo's blurred band down it, **Shine** sweeps a soft diagonal light
+  across it every few seconds, and **Glitch** keeps it steady with a brief
+  burst of shifted slices and split colours now and then. It applies to
+  uploads and gallery pictures alike and is not saved with the picture; the
+  default is None. Text messages scroll
   over the picture; turning the wall on or off or sending another picture ends
   it. Brightness changes, matrix controls and gallery deletes do not.
 - **Save pictures to a gallery** (optional "Save to gallery" checkbox). Without
@@ -507,6 +513,7 @@ base64 of exactly 24576 bytes (128×64 RGB, row-major); `seconds` is 1–86400 o
 | `POST /api/wall/drawers` | `{"drawers": {"up87": false, "youtube_up87": true, "youtube_freizeitparks": false, "clock": true}}` (all four, booleans, at least one `true`) | `{"drawers": {…}}`; 400 otherwise |
 | `POST /api/wall/picture` | `{"pixels": <pixels>, "seconds": 30, "save": false}` | `{"picture": true, "seconds": 30, "saved": null}` or the new gallery id; 409 when the gallery is full |
 | `POST /api/wall/picture` | `{"gallery": "<id>", "seconds": null}` | `{"picture": true, "seconds": null}`; 404 for an unknown id |
+| | Either picture body may add `"effect": "none"\|"scan"\|"shine"\|"glitch"` (default `"none"`) | 400 for any other effect |
 | `GET /api/wall/gallery` | — | `{"pictures": ["<id>", …], "items": [{"id": "<id>", "type": "picture"\|"clip"}, …]}`, newest first |
 | `GET /api/wall/gallery/<id>` | — | `{"pixels": <pixels>}` (a clip's thumbnail for clips) |
 | `POST /api/wall/gallery/delete` | `{"id": "<id>"}` | `{"deleted": true}` (picture, or clip and thumbnail); 404 for an unknown id |
@@ -589,7 +596,8 @@ python3 -m unittest discover -s tests -p "test_*.py" -v
 | `test_wall_video.py` | Clip storage and caps, YouTube link parsing and `yt-dlp` call, video state and message rules, video endpoints, panel hand-over to `video-viewer` |
 | `test_matrix_control.py` | Matrix state, queue, reset, shutdown, HTTPS server, token and peer checks |
 | `test_display_regressions.py` | Date/text rendering, privilege drop, worker exit and interrupt handling |
-| `test_youtube_api_key.py` | Environment-based YouTube key handling |
+| `test_youtube_api_key.py` | Environment-based YouTube key handling, per-channel selection |
+| `test_picture_effect.py` | Picture effects (scan, shine, glitch) with real Pillow; skipped where Pillow is missing |
 
 With Node.js installed, the control-page JavaScript behavior can also be
 checked locally without starting a display:
