@@ -15,15 +15,21 @@ VIEWER = "/home/pi/rpi-rgb-led-matrix/utils/video-viewer"
 popen = subprocess.Popen
 
 class MatrixElement:
-    def __init__(self, drawer, stepCount):
+    def __init__(self, names, drawer, stepCount):
+        self.names = names
         self.drawer = drawer
         self.stepCount = stepCount
 
+    def isOn(self, drawers):
+        return any(drawers.get(name, True) for name in self.names)
+
 class UP87Matrix(ledbase.LedBase):
+    # Names match wall_control.DRAWERS, which the control page switches on and off;
+    # the YouTube drawer has one per channel and stays in rotation while any is on.
     me = [
-            MatrixElement(DrawerUP87(), 300),
-            MatrixElement(DrawerYouTube(), 1000),
-            MatrixElement(DrawerClock(), 6000)
+            MatrixElement(["up87"], DrawerUP87(), 300),
+            MatrixElement(["youtube_up87", "youtube_freizeitparks"], DrawerYouTube(), 1000),
+            MatrixElement(["clock"], DrawerClock(), 6000)
             ]
 
     def __init__(self, control=None):
@@ -87,6 +93,13 @@ class UP87Matrix(ledbase.LedBase):
             self.pictureRaw = raw
         return self.pictureImg.copy()
 
+    def nextElement(self, element, drawers):
+        for offset in range(1, len(self.me) + 1):
+            candidate = (element + offset) % len(self.me)
+            if self.me[candidate].isOn(drawers):
+                return candidate
+        return element
+
     def viewerArgs(self, request, brightness):
         args = [VIEWER, "-C"]
         if request.forced_format:
@@ -147,7 +160,13 @@ class UP87Matrix(ledbase.LedBase):
             if picture is not None:
                 img = picture
             elif enabled:
+                drawers = self.control.get_drawers() if self.control is not None else {}
+                if not self.me[element].isOn(drawers):
+                    element = self.nextElement(element, drawers)
+                    step = 0
                 m = self.me[element]
+                if hasattr(m.drawer, "selectChannels"):
+                    m.drawer.selectChannels(drawers)
                 img = m.drawer.draw(step)
                 if img is False:
                     step = m.stepCount + 1
@@ -162,7 +181,7 @@ class UP87Matrix(ledbase.LedBase):
             canvas = self.matrix.SwapOnVSync(canvas)
             if enabled:
                 if step > m.stepCount:
-                    element = (element + 1) % len(self.me)
+                    element = self.nextElement(element, drawers)
                     step = 0
                 else:
                     step += 1

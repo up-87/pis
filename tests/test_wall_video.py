@@ -455,6 +455,7 @@ class WallVideoTests(TLSFixture, unittest.TestCase):
         server = self.start_wall()
         status, raw, _ = self.request(server, "GET", "/api/wall/status")
         self.assertEqual(json.loads(raw), {"enabled": True, "brightness": 20,
+                                           "drawers": twc.ALL_DRAWERS,
                                            "video": None, "videoError": None})
         self.control.play_clip_bytes(CLIP, False)
         request = self.control.current_video()

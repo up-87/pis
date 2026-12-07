@@ -26,6 +26,8 @@
     .brightness-row { flex-wrap: nowrap; }
     .brightness-row input[type=range] { flex: 1; min-width: 0; }
     .brightness-row input[type=number] { width: 4.5rem; flex: none; }
+    #drawers { margin-top: 1rem; border: 1px solid #ccc; border-radius: 4px; }
+    #drawers label { margin-top: .3rem; }
     .antialias-row { display: flex; align-items: center; gap: .5rem; }
     .antialias-row input[type=range] { flex: 1; min-width: 0; }
     .antialias-row output { min-width: 3rem; text-align: right; }
@@ -60,6 +62,13 @@
       <input id="brightness" type="range" min="1" max="100" step="1" value="20">
       <input id="brightness-number" type="number" min="1" max="100" step="1" value="20" inputmode="numeric" aria-label="Wall brightness in percent"><span>%</span>
     </div>
+    <fieldset id="drawers">
+      <legend>Wall rotation</legend>
+      <label><input id="drawer-up87" type="checkbox" checked>UP87 logo</label>
+      <label><input id="drawer-youtube_up87" type="checkbox" checked>YouTube subscribers: UP87</label>
+      <label><input id="drawer-youtube_freizeitparks" type="checkbox" checked>YouTube subscribers: UP87 Freizeitparks</label>
+      <label><input id="drawer-clock" type="checkbox" checked>Clock</label>
+    </fieldset>
   </section>
   <div id="content-tabs" class="tabs" role="tablist" aria-label="Content">
     <button id="content-tab-message" type="button" role="tab" aria-selected="true" aria-controls="message-section">Message</button>
@@ -125,6 +134,10 @@
     <p>Delete this from the gallery?</p>
     <button id="delete-cancel" type="button">Cancel</button><button id="delete-confirm" type="button">Delete</button>
   </dialog>
+  <dialog id="power-dialog">
+    <p id="power-message"></p>
+    <button id="power-cancel" type="button">Cancel</button><button id="power-confirm" type="button"></button>
+  </dialog>
   <script src="/image-crop.js"></script>
   <script src="/video-encode.js"></script>
   <script>
@@ -163,18 +176,33 @@
     $('status').onclick = () => control('status');
     $('on').onclick = () => control('mode', {enabled: true});
     $('off').onclick = () => control('mode', {enabled: false});
+    // Reset and Shut down ask in the page first; the action runs only on confirm.
+    let pendingPower = null;
+    function askPower(message, label, action) {
+      pendingPower = action;
+      $('power-message').textContent = message;
+      $('power-confirm').textContent = label;
+      $('power-dialog').showModal();
+    }
+    $('power-cancel').onclick = () => { pendingPower = null; $('power-dialog').close(); };
+    $('power-confirm').onclick = () => {
+      const action = pendingPower;
+      pendingPower = null;
+      $('power-dialog').close();
+      if (action !== null) return action();
+    };
     $('reset').onclick = () => {
-      const target = display === 'wall' ? 'wall' : 'matrix';
-      if (!confirm('Reset will restart the entire ' + target + ' Raspberry Pi. Continue?')) return;
-      return send('/api/' + display + '/reset', {}, () =>
-        'Restart requested; this page may disconnect while the Raspberry Pi restarts.');
+      const target = display;
+      askPower('Reset will restart the entire ' + target + ' Raspberry Pi. Continue?', 'Reset', () =>
+        send('/api/' + target + '/reset', {}, () =>
+          'Restart requested; this page may disconnect while the Raspberry Pi restarts.'));
     };
     $('shutdown').onclick = () => {
-      const target = display === 'wall' ? 'wall' : 'matrix';
-      if (!confirm('This will shut down the entire ' + target + ' Raspberry Pi. It stays off until ' +
-                   'its power is unplugged and reconnected. Continue?')) return;
-      return send('/api/' + display + '/shutdown', {}, () =>
-        'Shutdown requested; wait for the Raspberry Pi activity light to stop before unplugging it.');
+      const target = display;
+      askPower('This will shut down the entire ' + target + ' Raspberry Pi. It stays off until ' +
+               'its power is unplugged and reconnected. Continue?', 'Shut down', () =>
+        send('/api/' + target + '/shutdown', {}, () =>
+          'Shutdown requested; wait for the Raspberry Pi activity light to stop before unplugging it.'));
     };
     $('message-form').onsubmit = event => {
       event.preventDefault();
@@ -241,7 +269,31 @@
       $('brightness').value = String(brightness);
       return setBrightness(brightness);
     };
-    request('/api/wall/status').then(data => showBrightness(data.brightness), () => {});
+    // Drawers the wall rotates through; the last one still on cannot be switched off.
+    const DRAWERS = ['up87', 'youtube_up87', 'youtube_freizeitparks', 'clock'];
+    let drawerState = null;
+    function showDrawers(drawers) {
+      const on = DRAWERS.filter(name => drawers[name]).length;
+      for (const name of DRAWERS) {
+        $('drawer-' + name).checked = drawers[name];
+        $('drawer-' + name).disabled = on === 1 && drawers[name];
+      }
+    }
+    for (const name of DRAWERS) {
+      $('drawer-' + name).onchange = async () => {
+        const drawers = {};
+        for (const other of DRAWERS) drawers[other] = $('drawer-' + other).checked;
+        showDrawers(drawers);
+        const data = await send('/api/wall/drawers', {drawers}, () => 'Wall rotation updated.');
+        drawerState = data ? data.drawers : drawerState;
+        if (drawerState) showDrawers(drawerState);
+      };
+    }
+    request('/api/wall/status').then(data => {
+      showBrightness(data.brightness);
+      drawerState = data.drawers;
+      showDrawers(drawerState);
+    }, () => {});
 
     // Picture: either a new upload (cropped here) or a saved gallery picture.
     let picked = null;  // {kind: 'upload'} or {kind: 'gallery', id, canvas, tile}

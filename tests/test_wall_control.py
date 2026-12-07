@@ -24,6 +24,11 @@ ROOT = Path(__file__).resolve().parents[1]
 PATH = ROOT / "wall-display/scripts/led/wall_control.py"
 TOKEN = "b" * 40
 PICTURE_SIZE = 128 * 64 * 3
+ALL_DRAWERS = {"up87": True, "youtube_up87": True, "youtube_freizeitparks": True, "clock": True}
+
+
+def drawers(**changes):
+    return dict(ALL_DRAWERS, **changes)
 PIX = base64.b64encode(bytes(PICTURE_SIZE)).decode()
 
 
@@ -335,6 +340,49 @@ class WallControlTests(TLSFixture, unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.wall.WallControl(path)
 
+    def test_drawers_default_on_validate_and_persist(self):
+        self.assertEqual(self.control.get_drawers(), ALL_DRAWERS)
+        chosen = drawers(up87=False, youtube_up87=False, clock=False)
+        for bad in (drawers(up87=False, youtube_up87=False, youtube_freizeitparks=False, clock=False),
+                    {"up87": True, "youtube": True, "clock": True},
+                    drawers(x=True), drawers(up87=1), [], None):
+            with self.assertRaises(ValueError):
+                self.control.set_drawers(bad)
+        self.control.set_brightness(45)
+        self.control.set_drawers(chosen)
+        again = self.wall.WallControl(self.root / "wall-state.json")
+        self.assertEqual(again.get_drawers(), chosen)
+        self.assertEqual((again.get_enabled(), again.get_brightness()), (True, 45))
+        self.control.set_enabled(False)
+        self.control.set_brightness(50)
+        again = self.wall.WallControl(self.root / "wall-state.json")
+        self.assertEqual(again.get_drawers(), chosen)
+        returned = again.get_drawers()
+        returned["clock"] = True
+        self.assertFalse(again.get_drawers()["clock"], "callers get a copy")
+
+    def test_invalid_drawers_in_state_file_is_rejected(self):
+        path = self.root / "bad.json"
+        none_on = json.dumps(dict.fromkeys(ALL_DRAWERS, False))
+        for state in (none_on, '{"up87": true}', '[]'):
+            path.write_text('{"enabled": true, "drawers": %s}' % state, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                self.wall.WallControl(path)
+
+    def test_drawers_endpoint_and_status(self):
+        server = self.start_wall()
+        chosen = drawers(youtube_freizeitparks=False)
+        status, raw, _ = self.request(server, "POST", "/api/wall/drawers", {"drawers": chosen})
+        self.assertEqual((status, json.loads(raw)), (200, {"drawers": chosen}))
+        for bad in ({"drawers": dict.fromkeys(ALL_DRAWERS, False)},
+                    {"drawers": chosen, "x": 1}, {}, {"drawers": True}):
+            status, _, _ = self.request(server, "POST", "/api/wall/drawers", bad)
+            self.assertEqual(status, 400, bad)
+        status, raw, _ = self.request(server, "GET", "/api/wall/status")
+        self.assertEqual(json.loads(raw)["drawers"], chosen)
+        status, _, _ = self.request(server, "POST", "/api/matrix/drawers", {"drawers": chosen})
+        self.assertEqual(status, 404)
+
     def test_picture_validation(self):
         good = bytes(self.wall.PICTURE_BYTES)
         for pixels, seconds in ((good[:-1], 5), (bytearray(good), 5), ("x" * 24576, 5),
@@ -516,6 +564,7 @@ class WallControlTests(TLSFixture, unittest.TestCase):
             self.assertEqual(status, 400, bad)
         status, raw, _ = self.request(server, "GET", "/api/wall/status")
         self.assertEqual(json.loads(raw), {"enabled": True, "brightness": 40,
+                                           "drawers": ALL_DRAWERS,
                                            "video": None, "videoError": None})
 
     def test_matrix_has_no_picture_gallery_or_brightness(self):
@@ -628,7 +677,8 @@ class WallControlTests(TLSFixture, unittest.TestCase):
                 runpy.run_path(str(ROOT / "wall-display/scripts/led/up87piper.py"), run_name="__main__")
 
     def _load_up87(self):
-        rig = types.SimpleNamespace(frames=[], background_calls=[], submitted=[], built=[], text_options=[])
+        rig = types.SimpleNamespace(frames=[], background_calls=[], drawn=[], selected=[], submitted=[],
+                                    built=[], text_options=[])
 
         class FakeCanvas:
             def Clear(self):
@@ -656,8 +706,16 @@ class WallControlTests(TLSFixture, unittest.TestCase):
 
         ledbase.LedBase = type("LedBase", (), {"__init__": initialize_ledbase})
 
-        def drawer():
-            return types.SimpleNamespace(draw=lambda step: rig.background_calls.append(step) or FakeImage())
+        def drawer_class(name):
+            def draw(step):
+                rig.background_calls.append(step)
+                rig.drawn.append((name, step))
+                return FakeImage()
+            def select(drawers):
+                rig.selected.append((name, drawers))
+            if name == "DrawerYouTube":
+                return lambda: types.SimpleNamespace(draw=draw, selectChannels=select)
+            return lambda: types.SimpleNamespace(draw=draw)
 
         def frombytes(mode, size, data):
             self.assertEqual((mode, size), ("RGB", (128, 64)))
@@ -670,7 +728,7 @@ class WallControlTests(TLSFixture, unittest.TestCase):
                                         ("drawerYouTube", "DrawerYouTube"),
                                         ("drawerClock", "DrawerClock")):
             module = types.ModuleType(module_name)
-            setattr(module, class_name, drawer)
+            setattr(module, class_name, drawer_class(class_name))
             stubs[module_name] = module
 
         class Decorator:
@@ -811,6 +869,29 @@ class WallControlTests(TLSFixture, unittest.TestCase):
                        or (frame == 2 and self.control.set_brightness(30)))
         self.assertEqual(applied[0], 70)
         self.assertEqual(rig.matrix.brightness, 30)
+
+    def test_wall_rotation_skips_disabled_drawers(self):
+        rig = self._load_up87()
+        self.assertEqual([name for element in rig.module.UP87Matrix.me for name in element.names],
+                         list(self.wall.DRAWERS))
+        for element in rig.module.UP87Matrix.me:
+            element.stepCount = 0  # two frames per drawer
+        self.control.set_drawers(drawers(up87=False, youtube_up87=False))
+        rig.run_frames(count=6)
+        self.assertEqual(rig.drawn, [("DrawerYouTube", 0), ("DrawerYouTube", 1), ("DrawerClock", 0),
+                                     ("DrawerClock", 1), ("DrawerYouTube", 0), ("DrawerYouTube", 1)])
+        self.assertEqual(set(name for name, _ in rig.selected), {"DrawerYouTube"})
+        self.assertEqual(rig.selected[0][1], drawers(up87=False, youtube_up87=False),
+                         "the YouTube drawer learns which channels are on")
+
+    def test_wall_leaves_a_drawer_as_soon_as_it_is_disabled(self):
+        rig = self._load_up87()
+        for element in rig.module.UP87Matrix.me:
+            element.stepCount = 0
+        rig.run_frames(count=5, on_frame=lambda frame: frame == 1 and self.control.set_drawers(
+            drawers(up87=False, youtube_up87=False, youtube_freizeitparks=False)))
+        self.assertEqual(rig.drawn, [("DrawerUP87", 0), ("DrawerClock", 0), ("DrawerClock", 1),
+                                     ("DrawerClock", 0), ("DrawerClock", 1)])
 
 if __name__ == "__main__":
     unittest.main()

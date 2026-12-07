@@ -256,7 +256,7 @@ host/origin and matrix peer/token checks apply as for other control requests.
 
 The control page shows **Message**, **Picture**, and **Video** tabs below the
 status message; Message is selected by default, and Matrix offers only Message.
-The **Reset** button beside **Turn off** asks for confirmation before restarting
+The **Reset** button beside **Turn off** asks for confirmation in an in-page box before restarting
 the entire selected Raspberry Pi. The wall accepts `POST /api/wall/reset` and
 forwards `POST /api/matrix/reset` to the Matrix over its authenticated TLS
 channel; each accepts `{}` and requests `systemctl reboot --no-block`. A 202
@@ -268,7 +268,7 @@ a Pi or wall control listener that is itself unreachable; it does not diagnose
 the cause of intermittent Matrix freezes. Anyone with access to the page can
 request a whole-Pi reboot, so keep it restricted to the trusted home network.
 
-The **Shut down** button beside **Reset** also asks for confirmation, then
+The **Shut down** button beside **Reset** also asks for confirmation in the same box, then
 powers off the entire selected Raspberry Pi. The wall accepts
 `POST /api/wall/shutdown` and forwards `POST /api/matrix/shutdown` to the
 Matrix's `POST /shutdown` over its authenticated TLS channel; each accepts `{}`
@@ -309,6 +309,14 @@ For the wall only, the page can also:
   percent field next to it, above the Message/Picture/Video tabs. It applies
   immediately and is
   stored with the on/off state in `/var/lib/displays/wall-mode.json`.
+- **Choose the rotation.** The "Wall rotation" tick boxes below the brightness
+  switch the UP87 logo, the YouTube subscriber count of each channel (UP87,
+  UP87 Freizeitparks) and the Clock on or off. Normal mode cycles only through
+  the ticked items; the YouTube drawer shows the ticked channels in turn and is
+  skipped when neither is ticked. Unticking the item on screen leaves it at once. At least one stays on: the last ticked box is locked, and the
+  wall rejects a request that turns every drawer off (use **Turn off** for a
+  dark wall). The choice is stored in the same state file; a file without it
+  means all drawers on.
 - **Play video.** "Choose video" converts a clip in the browser
   (`video-encode.js`, WebCodecs, faster than real time): the first 60 s, up
   to 30 fps, centre-cropped to 2:1 and scaled to 128×64, written as a small
@@ -485,17 +493,18 @@ matrix calls to the matrix API (`GET /status`, `POST /mode`, `POST /message`),
 which still requires its secret. A successful message response means queued; a
 full queue returns HTTP 429.
 
-Picture, gallery, brightness and video endpoints are wall-only
+Picture, gallery, brightness, drawer and video endpoints are wall-only
 (`/api/matrix/...` equivalents return 404). `<pixels>` is
 base64 of exactly 24576 bytes (128×64 RGB, row-major); `seconds` is 1–86400 or
 `null` (until the next control).
 
 | Method and path | Body | Response |
 | --- | --- | --- |
-| `GET /api/wall/status` | — | `{"enabled": true, "brightness": 20, "video": null, "videoError": null}`; `video` is `{"state": "starting"\|"playing", "loop": bool, "source": "clip"\|"youtube"}` while one runs |
+| `GET /api/wall/status` | — | `{"enabled": true, "brightness": 20, "drawers": {"up87": true, "youtube_up87": true, "youtube_freizeitparks": true, "clock": true}, "video": null, "videoError": null}`; `video` is `{"state": "starting"\|"playing", "loop": bool, "source": "clip"\|"youtube"}` while one runs |
 | `POST /api/wall/reset` or `/api/matrix/reset` | `{}` | 202 `{"rebooting": true}`; 500 if the reboot request fails |
 | `POST /api/wall/shutdown` or `/api/matrix/shutdown` | `{}` | 202 `{"shuttingDown": true}`; 500 if the poweroff request fails |
 | `POST /api/wall/brightness` | `{"brightness": 40}` (1–100) | `{"brightness": 40}` |
+| `POST /api/wall/drawers` | `{"drawers": {"up87": false, "youtube_up87": true, "youtube_freizeitparks": false, "clock": true}}` (all four, booleans, at least one `true`) | `{"drawers": {…}}`; 400 otherwise |
 | `POST /api/wall/picture` | `{"pixels": <pixels>, "seconds": 30, "save": false}` | `{"picture": true, "seconds": 30, "saved": null}` or the new gallery id; 409 when the gallery is full |
 | `POST /api/wall/picture` | `{"gallery": "<id>", "seconds": null}` | `{"picture": true, "seconds": null}`; 404 for an unknown id |
 | `GET /api/wall/gallery` | — | `{"pictures": ["<id>", …], "items": [{"id": "<id>", "type": "picture"\|"clip"}, …]}`, newest first |
@@ -511,7 +520,7 @@ accepts up to 40 KiB, and `POST /api/wall/video`, which accepts up to
 4.25 MiB (a clip of at most 3 MiB); the limit is chosen from the path before
 the body is read. The page also loads `GET /image-crop.js` and
 `GET /video-encode.js` from the wall.
-Test pictures, gallery, brightness and text over a picture physically on the
+Test pictures, gallery, brightness, the rotation tick boxes and text over a picture physically on the
 wall after deployment, and video: a clip once and looping, a gallery clip, a
 YouTube link, a message during a video, and "Stop video". Test mode switching
 and message scrolling physically on both displays after deployment.

@@ -5,10 +5,11 @@ import json, urllib.request
 from urllib.parse import urlencode
 
 class YouTubeChannel:
-    def __init__(self, channelName, channelId, subscribers):
+    def __init__(self, channelName, channelId, subscribers, key):
         self.channelName = channelName
         self.channelId = channelId
         self.subscribers = subscribers
+        self.key = key
 
     def setSubscribers(subscribers):
         self.subscribers = subscribers
@@ -17,22 +18,36 @@ class DrawerYouTube:
     fontDir = "/home/pi/scripts/led/pix/"
     font = ImageFont.truetype(fontDir + "FontDroidSansMonoBold.ttf", 20)
     sfont = ImageFont.truetype(fontDir + "FontDroidSansMonoBold.ttf", 12)
+    # Keys match wall_control.DRAWERS, which the control page switches on and off.
     channels = [
-            YouTubeChannel("UP87", "UCO0iV8aI5-GPv_j2vI7q73g", 0),
-            YouTubeChannel("UP87 Freizeitparks", "UC_eWRdnRxw7IKYNKo6e7UNg", 0)
+            YouTubeChannel("UP87", "UCO0iV8aI5-GPv_j2vI7q73g", 0, "youtube_up87"),
+            YouTubeChannel("UP87 Freizeitparks", "UC_eWRdnRxw7IKYNKo6e7UNg", 0, "youtube_freizeitparks")
             ]
     channelNumber = 0
     fetchCount = 0
+    enabled = {}
     ytLogo = Image.open("/home/pi/scripts/led/pix/yt.png").convert("RGB")
+
+    def selectChannels(self, drawers):
+        self.enabled = drawers
+
+    def channelOn(self, channel):
+        return self.enabled.get(channel.key, True)
 
     def fetchSubCount(self):
         try:
             api_key = os.environ.get("YOUTUBE_API_KEY")
             if not api_key:
                 return False
+            for offset in range(len(self.channels)):
+                number = (self.channelNumber + offset) % len(self.channels)
+                if self.channelOn(self.channels[number]):
+                    break
+            else:
+                return False
             self.fetchCount = (self.fetchCount + 1) % (5 * len(self.channels))
-            self.currentChannel = self.channels[self.channelNumber]
-            self.channelNumber = (self.channelNumber + 1) % len(self.channels)
+            self.currentChannel = self.channels[number]
+            self.channelNumber = (number + 1) % len(self.channels)
             query = urlencode({
                 "part": "statistics",
                 "id": self.currentChannel.channelId,
@@ -56,6 +71,8 @@ class DrawerYouTube:
         if step == 0:
             if self.fetchSubCount() is False:
                 return False
+        elif not self.channelOn(self.currentChannel):
+            return False
         img = Image.new("RGB", (128, 64))
         draw = ImageDraw.Draw(img)
         if step < delay:

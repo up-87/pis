@@ -8,6 +8,7 @@ assert.ok(!/type=["']password["']/i.test(html));
 assert.ok(/<script src="\/image-crop\.js"><\/script>/.test(html));
 assert.ok(/<script src="\/video-encode\.js"><\/script>/.test(html));
 assert.ok(!/innerHTML/.test(html));
+assert.ok(!/\bconfirm\(/.test(html), 'confirmations use the in-page dialog, not the browser confirm()');
 assert.ok(!/id="rotate"/.test(html), 'rotate lives in the crop toolbar now');
 assert.ok(!/id="text-invert"/.test(html), 'the page does not expose Matrix text inversion');
 assert.ok(/\.mode-controls #reset\s*\{\s*margin-left:\s*auto;/.test(html),
@@ -80,8 +81,6 @@ const clipId = 'c'.repeat(16);
 const pixels = Buffer.alloc(PICTURE_BYTES, 7).toString('base64');
 const requests = [];
 let override = null;
-const confirmations = [];
-let confirmResult = true;
 let statusVideo = null, statusError = null;
 function route(url, options) {
   if (override) return override;
@@ -89,8 +88,11 @@ function route(url, options) {
   if (url.endsWith('/reset')) return {ok: true, status: 200, data: {rebooting: true}};
   if (url.endsWith('/shutdown')) return {ok: true, status: 202, data: {shuttingDown: true}};
   if (url === '/api/wall/status') {
-    return {ok: true, status: 200, data: {enabled: true, brightness: 33, video: statusVideo, videoError: statusError}};
+    return {ok: true, status: 200, data: {enabled: true, brightness: 33,
+      drawers: {up87: true, youtube_up87: false, youtube_freizeitparks: false, clock: true},
+      video: statusVideo, videoError: statusError}};
   }
+  if (url === '/api/wall/drawers') return {ok: true, status: 200, data: JSON.parse(options.body)};
   if (url === '/api/wall/gallery') {
     return {ok: true, status: 200, data: {pictures: ids, items: [
       {id: ids[0], type: 'picture'}, {id: ids[1], type: 'picture'}, {id: clipId, type: 'clip'}]}};
@@ -130,7 +132,6 @@ const VideoEncode = {
 };
 const context = {
   document, ImageCrop, VideoEncode,
-  confirm: message => { confirmations.push(message); return confirmResult; },
   URL: {createObjectURL: () => 'blob:clip', revokeObjectURL: url => revoked.push(url)},
   setTimeout: (fn, ms) => { timers.push({fn, ms}); return timers.length; },
   btoa: s => Buffer.from(s, 'binary').toString('base64'),
@@ -155,6 +156,34 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(requests[0].url, '/api/wall/status');
   assert.strictEqual(el('brightness').value, '33');
   assert.strictEqual(el('brightness-number').value, '33');
+
+  // Drawer tick boxes follow the wall status; the last one ticked cannot be cleared.
+  assert.ok(html.indexOf('id="brightness"') < html.indexOf('id="drawer-up87"') &&
+            html.indexOf('id="drawer-clock"') < html.indexOf('</section>'), 'drawers sit in the wall-only section');
+  const drawerNames = ['up87', 'youtube_up87', 'youtube_freizeitparks', 'clock'];
+  assert.ok(html.includes('YouTube subscribers: UP87<') && html.includes('YouTube subscribers: UP87 Freizeitparks<'),
+            'each YouTube channel has its own tick box');
+  assert.deepStrictEqual(drawerNames.map(n => el('drawer-' + n).checked), [true, false, false, true]);
+  assert.deepStrictEqual(drawerNames.map(n => el('drawer-' + n).disabled), [false, false, false, false]);
+  el('drawer-up87').checked = false;
+  await fire(el('drawer-up87'), 'change');
+  assert.strictEqual(last().url, '/api/wall/drawers');
+  assert.deepStrictEqual(body(last()),
+                         {drawers: {up87: false, youtube_up87: false, youtube_freizeitparks: false, clock: true}});
+  assert.strictEqual(el('drawer-clock').disabled, true, 'the only drawer left on is locked');
+  assert.strictEqual(el('drawer-up87').disabled, false);
+  assert.strictEqual(el('result').textContent, 'Wall rotation updated.');
+  el('drawer-youtube_freizeitparks').checked = true;
+  await fire(el('drawer-youtube_freizeitparks'), 'change');
+  assert.deepStrictEqual(body(last()),
+                         {drawers: {up87: false, youtube_up87: false, youtube_freizeitparks: true, clock: true}});
+  assert.strictEqual(el('drawer-clock').disabled, false);
+  override = {ok: false, status: 400, data: {error: 'invalid request'}};
+  el('drawer-clock').checked = false;
+  await fire(el('drawer-clock'), 'change');
+  override = null;
+  assert.strictEqual(el('drawer-clock').checked, true, 'a rejected change reverts to the saved state');
+  assert.strictEqual(el('result').textContent, 'Error: invalid request');
   // Until a picture is picked, only "Choose picture" (and "Gallery") show.
   assert.strictEqual(el('picture-controls').hidden, true);
   assert.strictEqual(crops.length, 1);
@@ -204,37 +233,47 @@ const body = request => JSON.parse(request.options.body);
   assert.strictEqual(el('wall-text-options').hidden, false);
   assert.strictEqual(el('text-size').disabled, false);
 
+  // Reset and Shut down ask in the page first; cancel sends nothing.
   const beforeCancelledReset = requests.length;
-  confirmResult = false;
-  await fire(el('reset'), 'click');
+  fire(el('reset'), 'click');
+  assert.strictEqual(el('power-dialog').open, true);
+  assert.ok(el('power-message').textContent.includes('entire wall Raspberry Pi'));
+  assert.strictEqual(el('power-confirm').textContent, 'Reset');
+  fire(el('power-cancel'), 'click');
+  assert.strictEqual(el('power-dialog').open, false);
+  await el('power-confirm').onclick();
   assert.strictEqual(requests.length, beforeCancelledReset, 'cancel leaves the Raspberry Pi running');
-  assert.ok(confirmations[confirmations.length - 1].includes('entire wall Raspberry Pi'));
-  confirmResult = true;
-  await fire(el('reset'), 'click');
+  fire(el('reset'), 'click');
+  await el('power-confirm').onclick();
+  assert.strictEqual(el('power-dialog').open, false);
   assert.strictEqual(last().url, '/api/wall/reset');
   assert.deepStrictEqual(body(last()), {});
   assert.ok(el('result').textContent.includes('may disconnect'));
   fire(el('tab-matrix'), 'click');
-  await fire(el('reset'), 'click');
+  fire(el('reset'), 'click');
+  assert.ok(el('power-message').textContent.includes('entire matrix Raspberry Pi'));
+  await el('power-confirm').onclick();
   assert.strictEqual(last().url, '/api/matrix/reset');
-  assert.ok(confirmations[confirmations.length - 1].includes('entire matrix Raspberry Pi'));
   fire(el('tab-wall'), 'click');
 
   const beforeCancelledShutdown = requests.length;
-  confirmResult = false;
-  await fire(el('shutdown'), 'click');
+  fire(el('shutdown'), 'click');
+  assert.strictEqual(el('power-dialog').open, true);
+  assert.ok(el('power-message').textContent.includes('shut down the entire wall Raspberry Pi'));
+  assert.ok(el('power-message').textContent.includes('power'), 'warns that restarting needs power cycling');
+  assert.strictEqual(el('power-confirm').textContent, 'Shut down');
+  fire(el('power-cancel'), 'click');
   assert.strictEqual(requests.length, beforeCancelledShutdown, 'cancel leaves the Raspberry Pi running');
-  assert.ok(confirmations[confirmations.length - 1].includes('shut down the entire wall Raspberry Pi'));
-  assert.ok(confirmations[confirmations.length - 1].includes('power'), 'warns that restarting needs power cycling');
-  confirmResult = true;
-  await fire(el('shutdown'), 'click');
+  fire(el('shutdown'), 'click');
+  await el('power-confirm').onclick();
   assert.strictEqual(last().url, '/api/wall/shutdown');
   assert.deepStrictEqual(body(last()), {});
   assert.ok(el('result').textContent.includes('Shutdown requested'));
   fire(el('tab-matrix'), 'click');
-  await fire(el('shutdown'), 'click');
+  fire(el('shutdown'), 'click');
+  assert.ok(el('power-message').textContent.includes('shut down the entire matrix Raspberry Pi'));
+  await el('power-confirm').onclick();
   assert.strictEqual(last().url, '/api/matrix/shutdown');
-  assert.ok(confirmations[confirmations.length - 1].includes('shut down the entire matrix Raspberry Pi'));
   fire(el('tab-wall'), 'click');
 
   // Existing mode and message controls go to the selected display.

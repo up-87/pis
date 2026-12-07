@@ -112,6 +112,17 @@ def _valid_brightness(value):
     return type(value) is int and 1 <= value <= 100
 
 
+# Rotation items the page switches: one per drawer, the YouTube drawer split
+# per channel (keys as in drawerYouTube.py's channel list).
+DRAWERS = ("up87", "youtube_up87", "youtube_freizeitparks", "clock")
+
+
+def _valid_drawers(value):
+    # Every drawer named, booleans only, and at least one left on.
+    return (isinstance(value, dict) and set(value) == set(DRAWERS)
+            and all(type(on) is bool for on in value.values()) and any(value.values()))
+
+
 class WallControl:
     def __init__(self, state_path, gallery_dir=None, queue_size=8, clip_dir=None,
                  temp_dir=None, video_gid=None, youtube_resolver=None):
@@ -144,17 +155,21 @@ class WallControl:
         brightness = state.get("brightness", DEFAULT_BRIGHTNESS)
         if not _valid_brightness(brightness):
             raise ValueError("invalid display brightness state")
+        drawers = state.get("drawers", dict.fromkeys(DRAWERS, True))
+        if not _valid_drawers(drawers):
+            raise ValueError("invalid display drawers state")
         self.enabled = state["enabled"]
         self.brightness = brightness
+        self.drawers = drawers
         self.picture = None
         self.picture_deadline = None
 
-    def _write_state(self, enabled, brightness):
+    def _write_state(self, enabled, brightness, drawers):
         self.state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=".mode-", dir=str(self.state_path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as file:
-                json.dump({"enabled": enabled, "brightness": brightness}, file)
+                json.dump({"enabled": enabled, "brightness": brightness, "drawers": drawers}, file)
                 file.flush()
                 os.fsync(file.fileno())
             os.replace(name, self.state_path)
@@ -170,7 +185,7 @@ class WallControl:
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         with self.lock:
-            self._write_state(enabled, self.brightness)
+            self._write_state(enabled, self.brightness, self.drawers)
             self.enabled = enabled
             self.revision += 1
             self.picture = None
@@ -185,8 +200,20 @@ class WallControl:
         if not _valid_brightness(brightness):
             raise ValueError("brightness must be an integer from 1 to 100")
         with self.lock:
-            self._write_state(self.enabled, brightness)
+            self._write_state(self.enabled, brightness, self.drawers)
             self.brightness = brightness
+
+    def get_drawers(self):
+        with self.lock:
+            return dict(self.drawers)
+
+    def set_drawers(self, drawers):
+        if not _valid_drawers(drawers):
+            raise ValueError("drawers must name every rotation item as a boolean with one on")
+        drawers = dict(drawers)
+        with self.lock:
+            self._write_state(self.enabled, self.brightness, drawers)
+            self.drawers = drawers
 
     def show_picture(self, pixels, seconds):
         check_picture(pixels, seconds)
@@ -677,6 +704,7 @@ class _Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/wall/status":
             control = self.server.control
             self._reply(200, {"enabled": control.get_enabled(), "brightness": control.get_brightness(),
+                              "drawers": control.get_drawers(),
                               "video": control.video_status(), "videoError": control.video_error()})
         elif self.path == "/api/wall/gallery":
             control = self.server.control
@@ -698,6 +726,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         paths = {"/api/wall/mode": ("wall", "mode"), "/api/wall/message": ("wall", "message"),
                  "/api/wall/picture": ("wall", "picture"), "/api/wall/brightness": ("wall", "brightness"),
+                 "/api/wall/drawers": ("wall", "drawers"),
                  "/api/wall/gallery/delete": ("wall", "gallery_delete"),
                  "/api/wall/video": ("wall", "video"), "/api/wall/video/stop": ("wall", "video_stop"),
                  "/api/matrix/mode": ("matrix", "mode"), "/api/matrix/message": ("matrix", "message"),
@@ -767,6 +796,11 @@ class _Handler(BaseHTTPRequestHandler):
                     raise ValueError("invalid brightness")
                 self.server.control.set_brightness(body["brightness"])
                 self._reply(200, {"brightness": self.server.control.get_brightness()})
+            elif action == "drawers":
+                if set(body) != {"drawers"}:
+                    raise ValueError("invalid drawers")
+                self.server.control.set_drawers(body["drawers"])
+                self._reply(200, {"drawers": self.server.control.get_drawers()})
             elif action == "picture":
                 self._post_picture(body)
             elif action == "video":

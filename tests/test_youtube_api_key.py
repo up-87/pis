@@ -167,6 +167,43 @@ class YouTubeApiKeyTests(unittest.TestCase):
         self.assertEqual(len(requested), 1)
         self.assertEqual(requested[0][1], 5)
 
+    def test_wall_drawer_fetches_only_enabled_channels(self):
+        drawer = self.drawer_youtube.DrawerYouTube()
+        self.assertEqual([channel.key for channel in drawer.channels],
+                         ["youtube_up87", "youtube_freizeitparks"])
+        requested = []
+
+        def fake_urlopen(url, timeout=None):
+            requested.append(parse_qs(urlsplit(url).query)["id"][0])
+            return io.BytesIO(RESPONSE)
+
+        def fetch(times):
+            requested.clear()
+            with patch.dict(os.environ, {"YOUTUBE_API_KEY": "configured-key"}):
+                with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                    for _ in range(times):
+                        drawer.fetchSubCount()
+            return list(requested)
+
+        up87, parks = (channel.channelId for channel in drawer.channels)
+        drawer.selectChannels({"up87": True, "youtube_up87": False, "youtube_freizeitparks": True,
+                               "clock": True})
+        self.assertEqual(fetch(3), [parks, parks, parks])
+        drawer.selectChannels({"up87": True, "youtube_up87": True, "youtube_freizeitparks": True,
+                               "clock": True})
+        self.assertEqual(fetch(2), [up87, parks])
+        drawer.selectChannels({"up87": True, "youtube_up87": False, "youtube_freizeitparks": False,
+                               "clock": True})
+        self.assertEqual(fetch(1), [])
+        self.assertFalse(drawer.fetchSubCount())
+
+    def test_wall_drawer_leaves_a_channel_as_soon_as_it_is_disabled(self):
+        drawer = self.drawer_youtube.DrawerYouTube()
+        drawer.currentChannel = drawer.channels[0]
+        drawer.selectChannels({"up87": True, "youtube_up87": False, "youtube_freizeitparks": True,
+                               "clock": True})
+        self.assertIs(drawer.draw(5), False)
+
     def test_wall_drawer_invalid_responses_use_fallback_and_close_response(self):
         for body in (b"not json", b'{"items":[]}', b'{"items":[{}]}'):
             with self.subTest(body=body):
